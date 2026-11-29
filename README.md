@@ -111,7 +111,8 @@ git config --global http.https://github.com.proxy http://127.0.0.1:7890
        ]
      }
      ```
-3. **安装 Antigravity 插件（可选，用于模型兜底 + 等我回答/每轮结束提醒）**：把仓库里的 `antigravity-plugin/` 文件夹复制到 `~/.gemini/config/plugins/whale-usage-antigravity/`（或在工作区 `.agents/plugins/` 下）即可。
+3. **独立用量统计与多设备同步（支持 OneDrive）**：右键菜单点击「反重力用量统计…」即可打开独立统计窗口，查看今天 / 近 24 小时 / 近 7 天 / 近 30 天 / 自定义时间段的 5 小时池与每周池消耗趋势、分设备对比，以及不同对话的累计 Token（自动合并子代理）与归因额度消耗。在窗口右上角「多设备同步 / 设置」中可修改本机名称，并将历史数据目录选到 OneDrive 等网盘的同一个文件夹——每台电脑只向各自的 `devices/<设备ID>/` 子目录追加写入 JSONL，零冲突自动合并统计。
+4. **安装 Antigravity 插件（可选，用于模型兜底 + 等我回答/每轮结束提醒）**：把仓库里的 `antigravity-plugin/` 文件夹复制到 `~/.gemini/config/plugins/whale-usage-antigravity/`（或在工作区 `.agents/plugins/` 下）即可。
 
 - 运行日志在 `%APPDATA%\Whale Usage\logs\main.log`，托盘菜单「打开日志文件夹」可以直接打开。出问题时请附上这个文件。
 
@@ -178,7 +179,7 @@ Both need plugin 0.2.0 or later; if you installed the plugin before, update `wha
 ### How it works
 
 - `plugin/`: after each Claude Code response, the plugin writes the reported rate-limit usage to `~/.claude/whale/usage.json`, and whether each session is waiting for you and how much its last turn used to `~/.claude/whale/sessions/<session id>.json`, through the official plugin API, without reading any credentials or recording the conversation.
-- `antigravity-plugin/`: native Antigravity lifecycle hooks plugin (`plugin.json` + `hooks.json`). Copy it to `~/.gemini/config/plugins/whale-usage-antigravity/` to sync the active `modelName`, waiting prompts (`ask_question`), and finished turns into `~/.gemini/antigravity/whale/`. For live quotas and per-task context windows, the app reads Antigravity 2.0's own `language_server.exe` RPC directly (weekly + 5-hour pools and per-trajectory context usage/limits via `hub_<port>.json`; no CLI or Google login needed); `antigravity-usage` and standard multi-group JSON at `~/.gemini/antigravity/whale/usage.json` remain optional fallbacks.
+- `antigravity-plugin/`: native Antigravity lifecycle hooks plugin (`plugin.json` + `hooks.json`). Copy it to `~/.gemini/config/plugins/whale-usage-antigravity/` to sync the active `modelName`, waiting prompts (`ask_question`), and finished turns into `~/.gemini/antigravity/whale/`. For live quotas and per-task context windows, the app reads Antigravity 2.0's own `language_server.exe` RPC directly (weekly + 5-hour pools and per-trajectory context usage/limits via `hub_<port>.json`; no CLI or Google login needed); `antigravity-usage` and standard multi-group JSON at `~/.gemini/antigravity/whale/usage.json` remain optional fallbacks. The standalone **Antigravity Usage Statistics** window (menu: 反重力用量统计…) tracks time-range consumption, per-device breakdown, and per-conversation quota/token attribution using append-only per-device JSONL files that can be pointed at a shared OneDrive folder without sync conflicts.
 - `src/`: the Electron app follows whichever of Claude or Antigravity 2.0 is in front (or lock to one in the menu), sits on the input box, reads Antigravity's active model label, and switches quota groups accordingly.
 - The run log is at `%APPDATA%\Whale Usage\logs\main.log` (menu: 打开日志文件夹). Attach it when reporting a problem.
 - Right-click the character or the tray icon for the menu, styled like the Windows tray menu of [Claude Auto Pass](https://github.com/tiger-git2022/claude-auto-pass): Windows 11 acrylic, rounded corners, Fluent icons, light or dark with Windows.

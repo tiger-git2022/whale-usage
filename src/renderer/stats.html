@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <title>反重力用量统计 - Whale Usage</title>
+  <link rel="stylesheet" href="stats.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="title-row">
+          <h1>反重力用量统计</h1>
+          <span id="sync-badge" class="badge">仅本机记录</span>
+        </div>
+        <div id="range-caption" class="subtitle">正在加载统计数据…</div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-device" type="button" class="btn btn-ghost" title="修改本机显示名称">
+          <span class="dot-live"></span>
+          <span id="current-device-label">本机</span>
+        </button>
+        <button id="btn-sync" type="button" class="btn btn-secondary">多设备同步 / 设置</button>
+        <button id="btn-refresh" type="button" class="btn btn-primary">刷新</button>
+      </div>
+    </header>
+
+    <section class="filters">
+      <div class="filter-row">
+        <div id="range-presets" class="segmented" role="tablist" aria-label="时间范围">
+          <button type="button" class="seg active" data-range="today">今天</button>
+          <button type="button" class="seg" data-range="24h">近 24 小时</button>
+          <button type="button" class="seg" data-range="7d">近 7 天</button>
+          <button type="button" class="seg" data-range="30d">近 30 天</button>
+          <button type="button" class="seg" data-range="custom">自定义</button>
+        </div>
+
+        <div id="custom-range" class="custom-range hidden">
+          <input id="date-start" type="date" aria-label="开始日期">
+          <span class="muted">至</span>
+          <input id="date-end" type="date" aria-label="结束日期">
+          <button id="btn-apply-custom" type="button" class="btn btn-sm">应用</button>
+        </div>
+
+        <div class="spacer"></div>
+
+        <div id="window-toggle" class="segmented" role="tablist" aria-label="统计窗口">
+          <button type="button" class="seg active" data-window="five_hour">5 小时池</button>
+          <button type="button" class="seg" data-window="seven_day">每周池</button>
+        </div>
+      </div>
+
+      <div class="filter-row chips-row">
+        <div class="chip-group">
+          <span class="chip-label">模型池</span>
+          <div id="group-chips" class="chips"></div>
+        </div>
+        <div class="chip-group">
+          <span class="chip-label">设备</span>
+          <div id="device-chips" class="chips"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="kpi-grid">
+      <div class="card kpi-card">
+        <div class="kpi-label" id="kpi-quota-label">5 小时池累计消耗</div>
+        <div class="kpi-value" id="kpi-quota-val">+0%</div>
+        <div class="kpi-sub" id="kpi-quota-sub">每周池 +0%</div>
+        <div class="kpi-pills" id="kpi-group-pills"></div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">区间累计 Token</div>
+        <div class="kpi-value" id="kpi-tokens-val">0</div>
+        <div class="kpi-sub" id="kpi-tokens-sub">输入 0 · 缓存 0 · 输出 0</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">活跃对话</div>
+        <div class="kpi-value" id="kpi-convs-val">0</div>
+        <div class="kpi-sub" id="kpi-convs-sub">0 次模型调用</div>
+      </div>
+      <div class="card kpi-card">
+        <div class="kpi-label">已同步设备</div>
+        <div class="kpi-value" id="kpi-devices-val">1</div>
+        <div class="kpi-sub" id="kpi-devices-sub">归因覆盖率 100%</div>
+      </div>
+    </section>
+
+    <section class="card chart-card">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <h2>时段消耗趋势</h2>
+          <span id="chart-granularity" class="muted">按小时</span>
+        </div>
+        <div class="card-tools">
+          <div id="stack-legend" class="legend"></div>
+          <div id="stack-toggle" class="segmented segmented-sm">
+            <button type="button" class="seg active" data-stack="group">按模型池</button>
+            <button type="button" class="seg" data-stack="device">按设备</button>
+          </div>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <div id="chart-body" class="chart-body"></div>
+        <div id="chart-empty" class="empty-box hidden">
+          当前时间段内还没有记录到额度变化。保持反重力与鲸鱼运行，发送对话后会自动采集并实时刷新。
+        </div>
+        <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+      </div>
+    </section>
+
+    <section id="devices-section" class="card">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <h2>分设备消耗对比</h2>
+          <span class="muted">点击设备卡片可筛选该设备的消耗与对话</span>
+        </div>
+      </div>
+      <div id="devices-grid" class="devices-grid"></div>
+    </section>
+
+    <section class="card convs-card">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <h2>不同对话消耗明细</h2>
+          <span id="convs-count" class="muted">0 个对话</span>
+        </div>
+        <div class="card-tools">
+          <input id="conv-search" class="search-input" type="search" placeholder="搜索对话标题或工作区…">
+          <select id="conv-sort" class="select-input" aria-label="排序方式">
+            <option value="quota">按额度消耗排序</option>
+            <option value="tokens">按 Token 排序</option>
+            <option value="recent">按最近活跃排序</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="conv-table">
+          <thead>
+            <tr>
+              <th class="col-title">对话 / 工作区</th>
+              <th class="col-group">模型池</th>
+              <th class="col-quota" id="th-quota">消耗额度 (5h)</th>
+              <th class="col-tokens">累计 Token / 调用</th>
+              <th class="col-time">最近活跃</th>
+            </tr>
+          </thead>
+          <tbody id="convs-tbody"></tbody>
+        </table>
+        <div id="convs-empty" class="empty-box hidden">
+          当前筛选条件下没有对话消耗记录。
+        </div>
+      </div>
+      <div class="footnote">
+        说明：Token 数为反重力本地逐轮实测累计值（已自动合并子代理）；额度 % 为共享池实际增量按时间窗归因（单对话独跑精确归属，多对话并发按加权 Token 分摊；未同步电脑或网页端消耗记入「其他设备 / 未归因消耗」）。
+      </div>
+    </section>
+  </div>
+
+  <dialog id="sync-dialog" class="modal">
+    <div class="modal-head">
+      <h3>多设备同步与本机设置</h3>
+      <button id="btn-close-dialog" type="button" class="icon-btn" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label for="input-device-name">本机显示名称</label>
+        <div class="field-row">
+          <input id="input-device-name" type="text" maxlength="40" placeholder="例如：家里的台式机 / 公司笔记本">
+          <button id="btn-save-device" type="button" class="btn btn-primary">保存名称</button>
+        </div>
+        <div class="field-hint">设备 ID：<code id="meta-device-id">-</code></div>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="field">
+        <label>历史数据目录（OneDrive 共享目录）</label>
+        <div id="meta-history-dir" class="path-box">-</div>
+        <div class="field-actions">
+          <button id="btn-choose-dir" type="button" class="btn btn-primary">选择 OneDrive / 同步文件夹…</button>
+          <button id="btn-open-dir" type="button" class="btn btn-secondary">打开文件夹</button>
+          <button id="btn-reset-dir" type="button" class="btn btn-ghost">恢复默认本地目录</button>
+        </div>
+        <div id="sync-status-msg" class="sync-msg hidden"></div>
+        <div class="field-hint">
+          每台电脑只向各自的 <code>devices/&lt;设备ID&gt;/</code> 子目录追加写入文件，在多台电脑上选择同一个 OneDrive 文件夹即可自动合并统计，不会发生文件覆盖冲突。切换目录时会自动迁移本机已有历史记录。
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="stats.js"></script>
+</body>
+</html>

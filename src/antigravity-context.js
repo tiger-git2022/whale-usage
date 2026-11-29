@@ -226,14 +226,23 @@ function extractWorkspaceName(data) {
   return ''
 }
 
+function extractParentCascadeId(data) {
+  if (!data || typeof data !== 'object') return null
+  if (typeof data.parentCascadeId === 'string' && data.parentCascadeId.trim()) return data.parentCascadeId.trim()
+  const meta = data.trajectoryMetadata
+  if (meta && typeof meta === 'object') {
+    if (typeof meta.parentCascadeId === 'string' && meta.parentCascadeId.trim()) return meta.parentCascadeId.trim()
+    if (typeof meta.parentConversationId === 'string' && meta.parentConversationId.trim()) return meta.parentConversationId.trim()
+  }
+  return null
+}
+
 function isSubagentSummary(data) {
   if (!data || typeof data !== 'object') return false
-  if (typeof data.parentCascadeId === 'string' && data.parentCascadeId.trim()) return true
+  if (extractParentCascadeId(data)) return true
   const meta = data.trajectoryMetadata
   if (meta && typeof meta === 'object') {
     if (meta.isSubagent === true || meta.isChild === true) return true
-    if (typeof meta.parentCascadeId === 'string' && meta.parentCascadeId.trim()) return true
-    if (typeof meta.parentConversationId === 'string' && meta.parentConversationId.trim()) return true
     if (typeof meta.trajectoryType === 'string' && SUBAGENT_TYPE_RE.test(meta.trajectoryType)) return true
     if (typeof meta.role === 'string' && SUBAGENT_TYPE_RE.test(meta.role)) return true
   }
@@ -284,6 +293,7 @@ function parseTrajectories(raw) {
 
     tasks.push({
       cascadeId,
+      parentCascadeId: extractParentCascadeId(data),
       title,
       isUntitled,
       status,
@@ -329,6 +339,7 @@ function parseConversationSummary(raw) {
 
   return {
     cascadeId,
+    parentCascadeId: parentId || null,
     title,
     isUntitled,
     status,
@@ -414,11 +425,98 @@ function extractBreakdown(cwm) {
     .slice(0, 6)
 }
 
+function classifyModelGroup(name) {
+  if (!name || typeof name !== 'string') return 'other'
+  const text = name.trim().toLowerCase()
+  if (!text || text === 'auto' || text === 'default') return 'other'
+  if (/\bargon\b/.test(text) || text.includes('argon')) return 'gemini_argon'
+  if (
+    /\b(claude|sonnet|opus|haiku|anthropic|gpt|openai|o1|o3|o4|codex|3p|third[_\-\s]?party)\b/.test(text) ||
+    text.includes('claude') ||
+    text.includes('gpt')
+  ) {
+    return 'claude'
+  }
+  if (text.includes('gemini') || /\b(neon|hydrogen|carbon|orchestrator|flash|lite)\b/.test(text)) {
+    return 'gemini'
+  }
+  return 'other'
+}
+
+// Aggregates cumulative token usage across all real model calls in GetCascadeTrajectoryGeneratorMetadata.
+function parseGeneratorMetadataTotals(raw, fallbackModel = '', modelNames = {}) {
+  const body = raw?.response && typeof raw.response === 'object' ? raw.response : raw
+  const list = Array.isArray(body?.generatorMetadata) ? body.generatorMetadata : []
+  if (list.length === 0) return null
+
+  let calls = 0
+  let inputTokens = 0
+  let cacheReadTokens = 0
+  let cacheCreationTokens = 0
+  let outputTokens = 0
+  let thinkingOutputTokens = 0
+  const byGroup = {}
+
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i]
+    if (!entry || typeof entry !== 'object') continue
+    const cm = entry.chatModel && typeof entry.chatModel === 'object' ? entry.chatModel : null
+    if (!cm) continue
+    const usage = extractUsageNumbers(cm.usage)
+    if (!usage) continue
+    const cwm = cm.chatStartMetadata?.contextWindowMetadata
+    // Skip shadow/title utility calls when they have no main chatStartMetadata.
+    if (!cwm && /M50$/i.test(usage.model)) continue
+
+    const model = (usage.model || (isConcreteModel(cm.model) ? cm.model.trim() : '') || fallbackModel || '').trim()
+    const modelLabel = resolveModelLabel(model, modelNames)
+    const groupId = classifyModelGroup(modelLabel || model)
+
+    calls += 1
+    inputTokens += usage.inputTokens
+    cacheReadTokens += usage.cacheReadTokens
+    cacheCreationTokens += usage.cacheCreationTokens
+    outputTokens += usage.outputTokens
+    thinkingOutputTokens += usage.thinkingOutputTokens
+
+    const bucket =
+      byGroup[groupId] ||
+      (byGroup[groupId] = {
+        calls: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        outputTokens: 0,
+        thinkingOutputTokens: 0,
+      })
+    bucket.calls += 1
+    bucket.inputTokens += usage.inputTokens
+    bucket.cacheReadTokens += usage.cacheReadTokens
+    bucket.cacheCreationTokens += usage.cacheCreationTokens
+    bucket.outputTokens += usage.outputTokens
+    bucket.thinkingOutputTokens += usage.thinkingOutputTokens
+  }
+
+  if (calls === 0) return null
+  return {
+    calls,
+    inputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
+    outputTokens,
+    thinkingOutputTokens,
+    totalTokens: inputTokens + cacheReadTokens + cacheCreationTokens + outputTokens,
+    byGroup,
+  }
+}
+
 // Parses GetCascadeTrajectoryGeneratorMetadata into a task's current context snapshot.
 function parseGeneratorMetadataContext(raw, fallbackModel = '', modelNames = {}) {
   const body = raw?.response && typeof raw.response === 'object' ? raw.response : raw
   const list = Array.isArray(body?.generatorMetadata) ? body.generatorMetadata : []
   if (list.length === 0) return null
+
+  const cumulative = parseGeneratorMetadataTotals(raw, fallbackModel, modelNames)
 
   let chosen = null
   let fallback = null
@@ -464,6 +562,7 @@ function parseGeneratorMetadataContext(raw, fallbackModel = '', modelNames = {})
     cacheCreationTokens: usage?.cacheCreationTokens || 0,
     outputTokens: usage?.outputTokens || 0,
     breakdown: extractBreakdown(cwm),
+    cumulative,
     source: 'gm',
   }
 }
@@ -841,6 +940,7 @@ function createContextReader({ discoverServers, requestJson, log } = {}) {
                 cacheCreationTokens: 0,
                 outputTokens: 0,
                 breakdown: [],
+                cumulative: null,
               }
             }
             return {
@@ -857,6 +957,7 @@ function createContextReader({ discoverServers, requestJson, log } = {}) {
               cacheCreationTokens: ctx.cacheCreationTokens,
               outputTokens: ctx.outputTokens,
               breakdown: ctx.breakdown,
+              cumulative: ctx.cumulative || null,
             }
           } catch (err) {
             if (log?.warn) log.warn('antigravity task context read failed:', task.cascadeId.slice(0, 8), err.message)
@@ -885,6 +986,7 @@ module.exports = {
   parseConversationSummary,
   parseConversationList,
   mergeTaskSummaries,
+  parseGeneratorMetadataTotals,
   parseGeneratorMetadataContext,
   parseStepsContext,
   matchTaskByTitles,
