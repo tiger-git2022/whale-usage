@@ -1,7 +1,7 @@
 // A small run log in <userData>/logs/main.log, kept under 1 MB (the previous one is main.old.log).
 // The tray menu opens the folder; it is what to look at when the widget or an update misbehaves.
 
-const { app } = process.versions.electron ? require('electron') : {}
+const { app } = process.versions.electron && !process.env.ELECTRON_RUN_AS_NODE ? require('electron') : {}
 const fs = require('fs')
 const os = require('os')
 const path = require('path')

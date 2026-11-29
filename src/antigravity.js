@@ -1131,7 +1131,10 @@ let pinnedTaskId = null
 
 function tasksSignature(list) {
   return (list || [])
-    .map(t => `${t.cascadeId}:${t.stepCount}:${t.status}:${t.contextUsed}:${t.contextLimit}:${t.model}:${t.title}`)
+    .map(
+      t =>
+        `${t.cascadeId}:${t.stepCount}:${t.status}:${t.contextUsed}:${t.contextLimit}:${t.model}:${t.title}:${t.cumulative?.calls || 0}:${t.cumulative?.totalTokens || 0}`,
+    )
     .join('|')
 }
 

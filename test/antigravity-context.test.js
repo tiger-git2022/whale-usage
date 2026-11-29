@@ -8,6 +8,7 @@ const {
   parseConversationSummary,
   parseConversationList,
   mergeTaskSummaries,
+  parseGeneratorMetadataTotals,
   parseGeneratorMetadataContext,
   parseStepsContext,
   matchTaskByTitles,
@@ -103,6 +104,7 @@ test('parseTrajectories sorts running tasks first, skips killed, and flags subag
   assert.strictEqual(tasks[0].isRunning, true)
   assert.strictEqual(tasks[0].model, 'MODEL_PLACEHOLDER_M532')
   assert.strictEqual(tasks[1].isSubagent, true)
+  assert.strictEqual(tasks[1].parentCascadeId, 'running-task')
   assert.strictEqual(tasks[2].isUntitled, true)
   assert.match(tasks[2].title, /未命名任务/)
   assert.strictEqual(tasks[3].workspace, 'Claude Whale')
@@ -472,4 +474,48 @@ test('buildRendererPayload attaches activeTask, pinned state, and honors context
   assert.strictEqual(disabled.contextEnabled, false)
   assert.deepStrictEqual(disabled.tasks, [])
   assert.strictEqual(disabled.activeTask, null)
+})
+
+test('parseGeneratorMetadataTotals sums multi-turn tokens by quota pool and skips shadow M50 calls', () => {
+  const totals = parseGeneratorMetadataTotals({
+    generatorMetadata: [
+      {
+        chatModel: {
+          model: 'MODEL_PLACEHOLDER_M532',
+          usage: { model: 'MODEL_PLACEHOLDER_M532', inputTokens: '3000', cacheReadTokens: '20000', outputTokens: '500' },
+          chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+        },
+      },
+      {
+        chatModel: {
+          model: 'MODEL_PLACEHOLDER_M50',
+          usage: { model: 'MODEL_PLACEHOLDER_M50', inputTokens: '9999', outputTokens: '99' },
+        },
+      },
+      {
+        chatModel: {
+          model: 'MODEL_PLACEHOLDER_M402',
+          usage: {
+            model: 'MODEL_PLACEHOLDER_M402',
+            inputTokens: '4000',
+            cacheReadTokens: '50000',
+            cacheCreationTokens: '2000',
+            outputTokens: '1200',
+          },
+          chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 256000 } },
+        },
+      },
+    ],
+  })
+  assert.ok(totals)
+  assert.strictEqual(totals.calls, 2)
+  assert.strictEqual(totals.inputTokens, 7000)
+  assert.strictEqual(totals.cacheReadTokens, 70000)
+  assert.strictEqual(totals.cacheCreationTokens, 2000)
+  assert.strictEqual(totals.outputTokens, 1700)
+  assert.strictEqual(totals.totalTokens, 80700)
+  assert.strictEqual(totals.byGroup.gemini.calls, 1)
+  assert.strictEqual(totals.byGroup.gemini.inputTokens, 3000)
+  assert.strictEqual(totals.byGroup.claude.calls, 1)
+  assert.strictEqual(totals.byGroup.claude.outputTokens, 1200)
 })

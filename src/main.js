@@ -10,6 +10,8 @@ const sessions = require('./sessions')
 const updater = require('./updater')
 const webusage = require('./webusage')
 const antigravity = require('./antigravity')
+const agHistory = require('./antigravity-history')
+const stats = require('./stats')
 const composer = require('./composer')
 const limits = require('./limits')
 const { targetState, makeToolWindow } = require('./win32')
@@ -66,6 +68,9 @@ const DEFAULTS = {
   antigravityGroupOverride: 'auto', // 'auto' follows active model, or a specific group id
   antigravityContextEnabled: true, // show per-task context window usage in Antigravity mode
   antigravityPinnedTaskId: null, // optional cascadeId pinned by clicking a task card
+  antigravityHistoryDir: null, // optional custom/OneDrive folder for multi-device Antigravity history
+  deviceId: null, // stable local machine identifier for multi-device stats
+  deviceName: null, // human-readable device alias (defaults to os.hostname())
   lastPortableExe: null, // remembers the real outer portable exe path across %TEMP% launches
 }
 
@@ -147,6 +152,16 @@ function loadSettings() {
     settings.skin = 'custom'
   }
   activeHost = settings.target === 'antigravity' ? 'antigravity' : 'claude'
+  let identityInitialized = false
+  if (!settings.deviceId) {
+    settings.deviceId = agHistory.generateDeviceId()
+    identityInitialized = true
+  }
+  if (!settings.deviceName) {
+    settings.deviceName = os.hostname() || settings.deviceId
+    identityInitialized = true
+  }
+  if (identityInitialized) saveSettings()
 }
 
 function saveSettings() {
@@ -297,6 +312,7 @@ function tick() {
         if (parsed) {
           log.info('synced antigravity usage from UI panel:', sig)
           antigravity.saveUsageFile(parsed)
+          recordAntigravityHistory()
           sendUsage()
         }
       }
@@ -352,6 +368,30 @@ function readClaudeUsage() {
   const weekly = (usage?.limits || []).filter(l => String(l.kind).startsWith('seven_day')).map(l => l.percentUsed)
   weeklyPercent = weekly.length ? Math.max(...weekly) : null
   return usage ? { ...usage, host: 'claude', hostLabel: 'Claude' } : { host: 'claude', hostLabel: 'Claude', limits: [] }
+}
+
+const historyRecorder = agHistory.createHistoryRecorder({
+  getDir: () => settings.antigravityHistoryDir || agHistory.defaultHistoryDir(),
+  getDevice: () => ({ deviceId: settings.deviceId, deviceName: settings.deviceName }),
+  log,
+})
+
+function recordAntigravityHistory() {
+  const pollerState = antigravity.state()
+  const fileUsage = antigravity.readUsageFile()
+  const merged = antigravity.mergeUsage(fileUsage, antigravity.latest(), {
+    authoritative: pollerState.source === 'native',
+  })
+  const now = Date.now()
+  let changed = false
+  if (merged && Array.isArray(merged.groups) && merged.groups.length > 0) {
+    if (historyRecorder.recordQuota(merged, { source: pollerState.source || 'file', now })) changed = true
+  }
+  const taskSnapshot = antigravity.latestTasks()
+  if (taskSnapshot.tasks && taskSnapshot.tasks.length > 0) {
+    if (historyRecorder.recordTasks(taskSnapshot.tasks, { now }) > 0) changed = true
+  }
+  if (changed) stats.notifyUpdated()
 }
 
 function readAntigravityUsage() {
@@ -628,6 +668,7 @@ function openMenu(at) {
     ...(showAntigravitySection
       ? [
           antigravityQuotaEntry(),
+          { type: 'item', id: 'ag:stats', icon: 'E9D2', text: '反重力用量统计…' },
           { type: 'item', id: 'ag:context', icon: 'E8FD', text: '显示反重力任务上下文', checked: settings.antigravityContextEnabled !== false },
           ...agGroupChips,
         ]
@@ -682,6 +723,7 @@ function openMenu(at) {
     'web:login': () => webusage.login(),
     'web:logout': confirmLogout,
     'ag:refresh': () => antigravity.refreshNow(),
+    'ag:stats': () => stats.open(),
     'ag:login': () => antigravity.login(url => shell.openExternal(url)),
     'ag:logout': () => antigravity.logout(),
     'ag:help': showAntigravityHelp,
@@ -863,6 +905,7 @@ function watchUsage() {
   const agStateFile = antigravity.statePath()
   fs.mkdirSync(path.dirname(agUsageFile), { recursive: true })
   fs.watchFile(agUsageFile, { interval: 1500 }, () => {
+    recordAntigravityHistory()
     if (activeHost === 'antigravity') sendUsage()
   })
   fs.watchFile(agStateFile, { interval: 1000 }, () => {
@@ -1033,6 +1076,27 @@ if (finishing) {
     tray.on('click', () => win.webContents.send('show-bubble'))
     tray.on('right-click', () => openMenu())
     rebuildTray()
+    stats.init({
+      iconPath: APP_ICON,
+      getConfig: () => ({
+        historyDir: settings.antigravityHistoryDir || agHistory.defaultHistoryDir(),
+        deviceId: settings.deviceId,
+        deviceName: settings.deviceName,
+      }),
+      setHistoryDir: dir => {
+        setSetting('antigravityHistoryDir', dir || null)
+        historyRecorder.resetCache()
+        historyRecorder.touchDevice()
+        recordAntigravityHistory()
+      },
+      setDeviceName: name => {
+        setSetting('deviceName', name)
+        historyRecorder.touchDevice()
+      },
+      refreshNow: () => antigravity.refreshNow(),
+    })
+    historyRecorder.touchDevice()
+    recordAntigravityHistory()
     watchUsage()
     webusage.start(() => {
       if (activeHost === 'claude') sendUsage()
@@ -1040,6 +1104,7 @@ if (finishing) {
     antigravity.setPinnedTaskId(settings.antigravityPinnedTaskId || null)
     antigravity.start(
       () => {
+        recordAntigravityHistory()
         if (activeHost === 'antigravity') sendUsage()
       },
       {
@@ -1054,6 +1119,7 @@ if (finishing) {
     scheduleUpdateChecks()
   })
   app.on('will-quit', () => {
+    stats.close()
     composer.stop()
     antigravity.stop()
     log.info('quit')
