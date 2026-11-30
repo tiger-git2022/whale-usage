@@ -29,10 +29,15 @@ const isLimitBanner = text => LIMIT_BANNER.test(text)
 
 // Model selector button/label patterns near Antigravity's composer (no single quotes).
 // Require a real model family/version after Gemini/Claude so workspace names like "Claude Whale" never match.
-const MODEL_LABEL = /\b(?:gemini\s+(?:\d|pro|flash|ultra|nano)[\w.\-/+\s()高中低]*|claude\s+(?:opus|sonnet|haiku|\d)[\w.\-/+\s()高中低]*|orchestrator\s*\([\w.\-/+\s()高中低]+\)|gpt(?:-[\w.\-]+)+[\w.\-/+\s()高中低]*)/i
-const MENU_BADGE = /新建|通知|不可用|unavailable|disabled|查看用量|view usage/i
+const MODEL_PICKER_PREFIX =
+  /^(?:(?:select|choose)\s+model\s*[,:\-]\s*current|current\s+model|model|选择模型\s*[,，：:\-]\s*当前|当前模型|模型)\s*[:：]\s*/i
+const MODEL_LABEL =
+  /\b(?:gemini\s+(?:\d|pro|flash|ultra|nano)[\w.\-/+\s()高中低]*|claude\s+(?:opus|sonnet|haiku|\d)[\w.\-/+\s()高中低]*|orchestrator\s*\([\w.\-/+\s()高中低]+\)|gpt(?:-[\w.\-]+)+[\w.\-/+\s()高中低]*)/i
+const MENU_BADGE = /新建|通知|不可用|\bnotice\b|unavailable|disabled|查看用量|view usage/i
+const COMPOSER_TOOLBAR_BUTTON =
+  /^(?:(?:select|choose)\s+model\b|add\s+context\b|agent\s+permissions\b|record\s+voice\s+memo\b|start\s+voice\s+mode\b|选择模型|添加上下文)/i
 
-const EFFORT_LINE = /^(?:[高中低]|\(?(?:high|medium|low|fast|thinking)\)?)$/i
+const EFFORT_LINE = /^(?:[高中低]|\(?(?:extra\s+high|high|medium|low|fast|thinking)\)?)$/i
 
 function normalizeModelCandidate(text) {
   if (typeof text !== 'string') return ''
@@ -40,9 +45,11 @@ function normalizeModelCandidate(text) {
     .split(/[\r\n]+/)
     .map(part => part.trim())
     .filter(Boolean)
-  if (lines.length === 1) return lines[0]
-  if (lines.length === 2 && EFFORT_LINE.test(lines[1])) return `${lines[0]} ${lines[1]}`
-  return ''
+  let clean = ''
+  if (lines.length === 1) clean = lines[0]
+  else if (lines.length === 2 && EFFORT_LINE.test(lines[1])) clean = `${lines[0]} ${lines[1]}`
+  if (!clean) return ''
+  return clean.replace(MODEL_PICKER_PREFIX, '').trim()
 }
 
 function isModelLabel(text) {
@@ -122,8 +129,7 @@ $docCond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTy
 $textCond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
 $modelCond = New-Object System.Windows.Automation.OrCondition(
   (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
-  (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)),
-  (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)))
+  (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)))
 $modelTextCond = New-Object System.Windows.Automation.OrCondition($modelCond, $textCond)
 $convTitleCond = New-Object System.Windows.Automation.OrCondition(
   (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)),
@@ -197,22 +203,29 @@ function Climb-AntigravityCard($anchor, $rootRect, $requireBigger) {
   $anchorRect = $anchor.Current.BoundingRectangle
   $anchorHeight = $anchorRect.Height
   $minWidth = [Math]::Max(360, $rootRect.Width * 0.25)
-  $maxHeight = [Math]::Min($rootRect.Height * 0.45, 520)
+  $maxHeight = [Math]::Min($rootRect.Height * 0.60, 620)
+  $preferredDelta = if ($requireBigger) { 24 } else { 8 }
+  $roundedFallback = $null
   $fallback = $null
+  $smallFallback = $null
   $cur = $anchor
-  for ($i = 0; $i -lt 14; $i++) {
+  for ($i = 0; $i -lt 16; $i++) {
     $cur = $walker.GetParent($cur)
     if (-not $cur) { break }
     $c = $cur.Current
     $r = $c.BoundingRectangle
-    if ($r.IsEmpty -or $r.Width -gt $rootRect.Width * 0.95 -or $r.Height -gt $rootRect.Height * 0.5) { break }
+    if ($r.IsEmpty) { continue }
+    if ($r.Width -gt $rootRect.Width * 0.95 -or $r.Height -gt $rootRect.Height * 0.65) { break }
     if ($r.Width -lt $minWidth -or $r.Height -lt 48 -or $r.Height -gt $maxHeight) { continue }
-    if ($c.ClassName -match '(^|\s)rounded|composer|prompt|chat-input|input-box' -and $r.Height -ge $anchorHeight + 8) { return $cur }
-    if (-not $fallback -and $r.Height -ge [Math]::Max($anchorHeight + 16, 56)) {
-      $fallback = $cur
-    }
+    $looksCard = $c.ClassName -match '(^|\s)rounded|composer|prompt|chat-input|input-box'
+    if ($looksCard -and $r.Height -ge $anchorHeight + $preferredDelta) { return $cur }
+    if ($looksCard -and -not $roundedFallback -and $r.Height -ge $anchorHeight + 8) { $roundedFallback = $cur }
+    if (-not $fallback -and $r.Height -ge [Math]::Max($anchorHeight + 24, 64)) { $fallback = $cur }
+    if (-not $smallFallback -and $r.Height -ge [Math]::Max($anchorHeight + 16, 56)) { $smallFallback = $cur }
   }
+  if ($roundedFallback) { return $roundedFallback }
   if ($fallback) { return $fallback }
+  if ($smallFallback) { return $smallFallback }
   if (-not $requireBigger -and $anchorRect.Width -ge $minWidth -and $anchorRect.Height -ge 48) { return $anchor }
   return $null
 }
@@ -221,6 +234,34 @@ function Find-AntigravityBox($hwnd) {
   $root = $AE::FromHandle([IntPtr]$hwnd)
   $rootRect = $root.Current.BoundingRectangle
   if ($rootRect.IsEmpty -or $rootRect.Width -le 0) { return $null }
+
+  # 1. Most reliable anchor in Antigravity 2.x (both new-chat and active chat, empty or typed):
+  #    the composer's own toolbar buttons ("Select model, current: ...", "Add context", etc.).
+  $toolbarMinTop = $rootRect.Top + $rootRect.Height * 0.15
+  $explicitPicker = $null
+  $explicitPickerBottom = -1
+  $toolbarBtn = $null
+  $toolbarBtnBottom = -1
+  foreach ($b in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $modelCond)) {
+    $c = $b.Current
+    $r = $c.BoundingRectangle
+    if ($c.IsOffscreen -or $r.IsEmpty -or $r.Top -lt $toolbarMinTop -or $r.Height -gt 72) { continue }
+    $nm = [string]$c.Name
+    if ((Is-ExplicitModelPicker $nm) -and $r.Bottom -gt $explicitPickerBottom) {
+      $explicitPickerBottom = $r.Bottom
+      $explicitPicker = $b
+    } elseif ($nm -match '${COMPOSER_TOOLBAR_BUTTON.source}' -and $r.Bottom -gt $toolbarBtnBottom) {
+      $toolbarBtnBottom = $r.Bottom
+      $toolbarBtn = $b
+    }
+  }
+  foreach ($anchor in @($explicitPicker, $toolbarBtn)) {
+    if (-not $anchor) { continue }
+    $card = Climb-AntigravityCard $anchor $rootRect $true
+    if ($card) { return $card }
+  }
+
+  # 2. Edit / Document candidates (covers older layouts or custom editors).
   $best = $null
   $bestScore = -1
   $candidates = @()
@@ -240,11 +281,11 @@ function Find-AntigravityBox($hwnd) {
     if ($r.Height -gt $rootRect.Height * 0.6) { continue }
     $meta = ([string]$c.ClassName + ' ' + [string]$c.Name + ' ' + [string]$c.HelpText + ' ' + [string]$c.AutomationId)
     $looksChat = $meta -match 'ProseMirror|Lexical|tiptap|composer|prompt|message|chat|ask|anything|询问|输入|任何问题|提及|触发|消息|对话'
-    $inLowerHalf = $r.Top -ge ($rootRect.Top + $rootRect.Height * 0.35)
-    if (-not $looksChat -and -not $inLowerHalf) { continue }
+    $inLowerArea = $r.Top -ge ($rootRect.Top + $rootRect.Height * 0.25)
+    if (-not $looksChat -and -not $inLowerArea) { continue }
     $score = 0
     if ($looksChat) { $score += 10000 }
-    if ($inLowerHalf) { $score += 2000 }
+    if ($inLowerArea) { $score += 2000 }
     $score += [int]($r.Bottom - $rootRect.Top)
     $score += [int]($r.Right - $rootRect.Left)
     if ($score -gt $bestScore) {
@@ -257,8 +298,8 @@ function Find-AntigravityBox($hwnd) {
     if ($card) { return $card }
   }
 
-  # Fallback: anchor on Antigravity 2.0's bottom composer placeholder text or model picker button
-  $minTop = $rootRect.Top + $rootRect.Height * 0.48
+  # 3. Fallback: composer placeholder text or legacy bare model picker button.
+  $minTop = $rootRect.Top + $rootRect.Height * 0.20
   foreach ($t in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond)) {
     $c = $t.Current
     $r = $c.BoundingRectangle
@@ -270,7 +311,7 @@ function Find-AntigravityBox($hwnd) {
   }
   $bestModelAnchor = $null
   $bestModelBottom = -1
-  foreach ($b in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $modelTextCond)) {
+  foreach ($b in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $modelCond)) {
     $c = $b.Current
     $r = $c.BoundingRectangle
     if ($c.IsOffscreen -or $r.IsEmpty -or $r.Top -lt $minTop -or $r.Height -gt 72) { continue }
@@ -318,9 +359,17 @@ function Match-ModelText($text) {
   } else {
     return $null
   }
-  if ($t.Length -eq 0 -or $t.Length -gt 48 -or $t -match '[,;!?。，！？；]|https?://|新建|通知|不可用|查看用量|unavailable|disabled|view usage') { return $null }
+  $t = ($t -replace '${MODEL_PICKER_PREFIX.source}', '').Trim()
+  if ($t.Length -eq 0 -or $t.Length -gt 48 -or $t -match '[,;!?。，！？；]|https?://|${MENU_BADGE.source}') { return $null }
   if ($t -match '${MODEL_LABEL.source}') { return $matches[0].Trim() }
   return $null
+}
+
+function Is-ExplicitModelPicker($text) {
+  if (-not $text) { return $false }
+  $s = ([string]$text).Trim()
+  if ($s -notmatch '${MODEL_PICKER_PREFIX.source}') { return $false }
+  return [bool](Match-ModelText $s)
 }
 
 function Find-AntigravityModel($hwnd, $boxEl) {
@@ -332,37 +381,83 @@ function Find-AntigravityModel($hwnd, $boxEl) {
     $p1 = $walker.GetParent($boxEl)
     if ($p1) { $scopes += $p1 }
   }
-  $bestHit = $null
-  $bestBottom = -1
+
+  # 1. Inside the composer box (and its direct parent), prefer an explicit model picker button,
+  #    then a bare model button/combobox, then a model text node.
   foreach ($scope in $scopes) {
-    foreach ($el in $scope.FindAll([System.Windows.Automation.TreeScope]::Descendants, $modelTextCond)) {
+    $bestExplicit = $null
+    $bestExplicitBottom = -1
+    $bestBtn = $null
+    $bestBtnBottom = -1
+    foreach ($el in $scope.FindAll([System.Windows.Automation.TreeScope]::Descendants, $modelCond)) {
+      $c = $el.Current
+      $r = $c.BoundingRectangle
+      if ($c.IsOffscreen -or $r.IsEmpty -or $r.Height -gt 72) { continue }
+      $nm = [string]$c.Name
+      $hp = [string]$c.HelpText
+      if (Is-ExplicitModelPicker $nm) {
+        $hit = Match-ModelText $nm
+        if ($hit -and $r.Bottom -gt $bestExplicitBottom) { $bestExplicitBottom = $r.Bottom; $bestExplicit = $hit }
+      } elseif (Is-ExplicitModelPicker $hp) {
+        $hit = Match-ModelText $hp
+        if ($hit -and $r.Bottom -gt $bestExplicitBottom) { $bestExplicitBottom = $r.Bottom; $bestExplicit = $hit }
+      } else {
+        $hit = Match-ModelText $nm
+        if (-not $hit) { $hit = Match-ModelText $hp }
+        if ($hit -and $r.Bottom -gt $bestBtnBottom) { $bestBtnBottom = $r.Bottom; $bestBtn = $hit }
+      }
+    }
+    if ($bestExplicit) { return $bestExplicit }
+    if ($bestBtn) { return $bestBtn }
+  }
+
+  # 2. Anywhere in the window, an explicit "Select model, current: ..." button is unambiguous
+  #    (works on the centered new-chat composer and is immune to open dropdown MenuItems).
+  $bestExplicit = $null
+  $bestExplicitBottom = -1
+  $bestFallback = $null
+  $bestFallbackBottom = -1
+  $minTop = if (-not $rootRect.IsEmpty) { $rootRect.Top + $rootRect.Height * 0.55 } else { 0 }
+  foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $modelCond)) {
+    $c = $el.Current
+    $r = $c.BoundingRectangle
+    if ($c.IsOffscreen -or $r.IsEmpty -or $r.Height -gt 72 -or $r.Width -gt 480) { continue }
+    $nm = [string]$c.Name
+    $hp = [string]$c.HelpText
+    if (Is-ExplicitModelPicker $nm) {
+      $hit = Match-ModelText $nm
+      if ($hit -and $r.Bottom -gt $bestExplicitBottom) { $bestExplicitBottom = $r.Bottom; $bestExplicit = $hit }
+      continue
+    }
+    if (Is-ExplicitModelPicker $hp) {
+      $hit = Match-ModelText $hp
+      if ($hit -and $r.Bottom -gt $bestExplicitBottom) { $bestExplicitBottom = $r.Bottom; $bestExplicit = $hit }
+      continue
+    }
+    if (-not $rootRect.IsEmpty -and $r.Top -ge $minTop -and $r.Height -le 64 -and $r.Width -le 420) {
+      $hit = Match-ModelText $nm
+      if (-not $hit) { $hit = Match-ModelText $hp }
+      if ($hit -and $r.Bottom -gt $bestFallbackBottom) { $bestFallbackBottom = $r.Bottom; $bestFallback = $hit }
+    }
+  }
+  if ($bestExplicit) { return $bestExplicit }
+
+  # 3. Legacy fallback: text node inside the composer box, or bare model button in the lower area.
+  foreach ($scope in $scopes) {
+    $bestText = $null
+    $bestTextBottom = -1
+    foreach ($el in $scope.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond)) {
       $c = $el.Current
       $r = $c.BoundingRectangle
       if ($c.IsOffscreen -or $r.IsEmpty -or $r.Height -gt 72) { continue }
       $hit = Match-ModelText $c.Name
-      if (-not $hit) { $hit = Match-ModelText $c.HelpText }
-      if ($hit -and $r.Bottom -gt $bestBottom) {
-        $bestBottom = $r.Bottom
-        $bestHit = $hit
-      }
+      if ($hit -and $r.Bottom -gt $bestTextBottom) { $bestTextBottom = $r.Bottom; $bestText = $hit }
     }
-    if ($bestHit) { return $bestHit }
+    if ($bestText) { return $bestText }
   }
-  if (-not $rootRect.IsEmpty) {
-    $minTop = $rootRect.Top + $rootRect.Height * 0.72
-    foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $modelTextCond)) {
-      $c = $el.Current
-      $r = $c.BoundingRectangle
-      if ($c.IsOffscreen -or $r.IsEmpty -or $r.Top -lt $minTop -or $r.Height -gt 64 -or $r.Width -gt 420) { continue }
-      $hit = Match-ModelText $c.Name
-      if (-not $hit) { $hit = Match-ModelText $c.HelpText }
-      if ($hit -and $r.Bottom -gt $bestBottom) {
-        $bestBottom = $r.Bottom
-        $bestHit = $hit
-      }
-    }
-  }
-  if (-not $bestHit -and $hwnd -ne $script:modelDebuggedHwnd -and -not $rootRect.IsEmpty) {
+  if ($bestFallback) { return $bestFallback }
+
+  if ($hwnd -ne $script:modelDebuggedHwnd -and -not $rootRect.IsEmpty) {
     $script:modelDebuggedHwnd = $hwnd
     $diagScope = if ($boxEl) { $boxEl } else { $root }
     $diagMinTop = $rootRect.Top + $rootRect.Height * 0.75
@@ -380,7 +475,7 @@ function Find-AntigravityModel($hwnd, $boxEl) {
     $samples = @($rows | Sort-Object Bottom -Descending | Select-Object -First 12 | ForEach-Object { $_.Text })
     $script:lastDebug = "model-miss box=$([bool]$boxEl) items=[" + ($samples -join '; ') + ']'
   }
-  return $bestHit
+  return $null
 }
 
 function Find-AntigravityUsageTexts($hwnd) {
@@ -566,20 +661,27 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     }
     if ($wantBox) {
       $age = ([DateTime]::UtcNow - $searched).TotalSeconds
-      if ($hwnd -ne $boxHwnd -or $hostType -ne $boxHost -or ((-not $box) -and $age -gt 1) -or $age -gt 5) {
+      $sameTarget = ($hwnd -eq $boxHwnd -and $hostType -eq $boxHost)
+      if (-not $sameTarget -or ((-not $box) -and $age -gt 1) -or $age -gt 5) {
         $searched = [DateTime]::UtcNow
         $boxHwnd = $hwnd
         $boxHost = $hostType
-        $box = if ($hostType -eq 'antigravity') { Find-AntigravityBox $hwnd } else { Find-ClaudeBox $hwnd }
+        $found = if ($hostType -eq 'antigravity') { Find-AntigravityBox $hwnd } else { Find-ClaudeBox $hwnd }
+        if ($found) { $box = $found }
+        elseif (-not $sameTarget) { $box = $null }
       }
       if ($box) {
-        $c = $box.Current
-        $r = $c.BoundingRectangle
-        if ($c.IsOffscreen -or $r.IsEmpty -or $r.Width -le 0) { $box = $null }
-        else {
-          $fields += '"x":' + [int]$r.X + ',"y":' + [int]$r.Y + ',"w":' + [int]$r.Width + ',"h":' + [int]$r.Height
-          $wr = $AE::FromHandle([IntPtr]$hwnd).Current.BoundingRectangle
-          if (-not $wr.IsEmpty) { $fields += '"wx":' + [int]$wr.X + ',"wy":' + [int]$wr.Y + ',"ww":' + [int]$wr.Width + ',"wh":' + [int]$wr.Height }
+        try {
+          $c = $box.Current
+          $r = $c.BoundingRectangle
+          if ($c.IsOffscreen -or $r.IsEmpty -or $r.Width -le 0) { $box = $null }
+          else {
+            $fields += '"x":' + [int]$r.X + ',"y":' + [int]$r.Y + ',"w":' + [int]$r.Width + ',"h":' + [int]$r.Height
+            $wr = $AE::FromHandle([IntPtr]$hwnd).Current.BoundingRectangle
+            if (-not $wr.IsEmpty) { $fields += '"wx":' + [int]$wr.X + ',"wy":' + [int]$wr.Y + ',"ww":' + [int]$wr.Width + ',"wh":' + [int]$wr.Height }
+          }
+        } catch {
+          $box = $null
         }
       }
     }
