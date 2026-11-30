@@ -1019,17 +1019,19 @@ function buildRendererPayload({
   contextEnabled = true,
 }) {
   const groups = usage?.groups || []
-  const chosen = resolveActiveGroup(groups, activeModel || usage?.activeModel || null, overrideGroup)
+  const rawTasks = contextEnabled && Array.isArray(tasks) ? tasks : []
+  const resolvedTask = contextEnabled
+    ? context.resolveActiveTask(rawTasks, { pinnedTaskId, uiConversationId, uiConversationTitles, hookConversationId })
+    : null
+  const taskFallbackModel = resolvedTask ? resolvedTask.modelLabel || resolvedTask.model || null : null
+  const effectiveModel = activeModel || usage?.activeModel || taskFallbackModel || null
+  const chosen = resolveActiveGroup(groups, effectiveModel, overrideGroup)
   const orderedGroups = chosen
     ? [chosen, ...groups.filter(g => g.id !== chosen.id)].map(g => ({ ...g, active: g.id === chosen.id }))
     : []
   const limits = chosen
     ? chosen.limits.map(l => ({ ...l, groupId: chosen.id, groupLabel: chosen.label, shortLabel: chosen.shortLabel, color: chosen.color }))
     : []
-  const rawTasks = contextEnabled && Array.isArray(tasks) ? tasks : []
-  const resolvedTask = contextEnabled
-    ? context.resolveActiveTask(rawTasks, { pinnedTaskId, uiConversationId, uiConversationTitles, hookConversationId })
-    : null
   const normalizedTasks = rawTasks.map(task => ({
     ...task,
     active: Boolean(resolvedTask && task.cascadeId === resolvedTask.cascadeId),
@@ -1040,7 +1042,7 @@ function buildRendererPayload({
     host: 'antigravity',
     hostLabel: 'Antigravity',
     updatedAt: usage?.updatedAt || tasksUpdatedAt || null,
-    activeModel: activeModel || usage?.activeModel || null,
+    activeModel: effectiveModel,
     activeGroup: chosen?.id || null,
     activeGroupLabel: chosen?.label || null,
     overrideGroup,
