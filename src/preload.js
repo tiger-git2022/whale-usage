@@ -9,7 +9,7 @@ contextBridge.exposeInMainWorld('whale', {
   mouseOverPet: over => ipcRenderer.send('mouse-over-pet', over),
   dragStart: () => ipcRenderer.send('drag-start'),
   dragMove: () => ipcRenderer.send('drag-move'),
-  dragEnd: () => ipcRenderer.send('drag-end'),
+  dragEnd: (commit = true) => ipcRenderer.send('drag-end', commit),
   resizeStep: direction => ipcRenderer.send('resize-step', direction),
   openMenu: () => ipcRenderer.send('open-menu'),
   selectGroup: groupId => ipcRenderer.send('select-group', groupId),

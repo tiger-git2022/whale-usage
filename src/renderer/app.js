@@ -709,7 +709,6 @@ pet.addEventListener('pointerdown', e => {
   press = { x: e.screenX, y: e.screenY, moved: false }
   pet.classList.add('pressed')
   pop(false)
-  window.whale.dragStart()
 })
 
 pet.addEventListener('pointermove', e => {
@@ -717,23 +716,27 @@ pet.addEventListener('pointermove', e => {
   if (!press.moved && Math.hypot(e.screenX - press.x, e.screenY - press.y) > 4) {
     press.moved = true
     pet.classList.add('dragging')
+    window.whale.dragStart()
   }
   if (press.moved) window.whale.dragMove()
 })
 
-pet.addEventListener('pointerup', () => {
+function finishPress({ commit = false, click = false } = {}) {
   if (!press) return
-  const wasClick = !press.moved
+  const wasMoved = press.moved
   press = null
   pet.classList.remove('pressed', 'dragging')
-  window.whale.dragEnd()
+  if (wasMoved) window.whale.dragEnd(commit)
   pop(true)
-  bounce()
-  if (wasClick) {
+  if (commit || click) bounce()
+  if (click && !wasMoved) {
     if (bubble.classList.contains('hidden') || !pinned) showBubble({ pin: true })
     else hideBubble()
   }
-})
+}
+
+pet.addEventListener('pointerup', () => finishPress({ commit: true, click: true }))
+pet.addEventListener('pointercancel', () => finishPress({ commit: false, click: false }))
 
 // Clicks on transparent parts of the window go through to the app underneath.
 let overPet = false
