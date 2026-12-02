@@ -73,6 +73,13 @@ button.row:active { background: var(--pressed); }
 
 .text { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 360px; }
 
+.shortcut {
+  margin-left: 16px;
+  color: var(--text-disabled);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .check {
   margin-left: 16px;
   font: 12px "Segoe Fluent Icons", "Segoe MDL2 Assets";

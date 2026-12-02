@@ -1,6 +1,6 @@
 // Draws the rows main.js sends:
-//   { type: 'header', text }                         the app name and version
-//   { type: 'item', id, text, icon, checked?, enabled? }
+//   { type: 'header', text }                                    the app name and version
+//   { type: 'item', id, text, icon, checked?, enabled?, shortcut? }
 //   { type: 'chips', text, icon, chips: [{ id, text, selected }] }
 //   { type: 'separator' }
 // `icon` is a Segoe Fluent Icons code point, like "E8BD".
@@ -45,7 +45,9 @@ function row(entry) {
   button.setAttribute('role', entry.checked === undefined ? 'menuitem' : 'menuitemcheckbox')
   if (entry.checked !== undefined) button.setAttribute('aria-checked', String(entry.checked))
   button.disabled = entry.enabled === false
-  button.append(icon(entry.icon), el('span', 'text', entry.text), el('span', 'check', ''))
+  button.append(icon(entry.icon), el('span', 'text', entry.text))
+  if (entry.shortcut) button.append(el('span', 'shortcut', entry.shortcut))
+  if (entry.checked !== undefined || !entry.shortcut) button.append(el('span', 'check', ''))
   button.addEventListener('click', () => window.menu.choose(entry.id))
   return button
 }
