@@ -51,6 +51,25 @@ test('boundsFor respects a pet placed fully inside a secondary display', () => {
   assert.strictEqual(b.x, Math.round(-1200 + 1100 + d.inset - d.w))
 })
 
+test('boundsFor clamps a pet spanning a gap between non-adjacent displays onto one display', () => {
+  const d = dims(0.7)
+  const gappedDisplays = [
+    { bounds: { x: -1320, y: 0, width: 1280, height: 800 }, workArea: { x: -1320, y: 0, width: 1280, height: 760 } },
+    PRIMARY,
+  ]
+  // Pet width ~75.6 spans [-45.6, 30], straddling the [-40, 0] gap with left corners on left display and right corners on primary
+  const host = { x: 0, y: 40, width: 1200, height: 700 }
+  const box = { x: 0, y: 500, width: 30, height: 80 }
+  const pos = { anchor: { dx: 0, dy: -100 }, boxAnchor: { dx: 0, dy: 2 } }
+
+  const b = boundsFor(host, box, pos, d, gappedDisplays)
+  assert.strictEqual(b.clamped, true)
+  const petRight = b.x + d.w - d.inset
+  const petLeft = petRight - d.pet
+  assert.ok(petLeft >= PRIMARY.workArea.x - 1)
+  assert.ok(petRight <= PRIMARY.workArea.x + PRIMARY.workArea.width + 1)
+})
+
 test('boundsFor clamps vertically inside workArea unless the host covers full display bounds', () => {
   const d = dims(0.7)
   const normalHost = { x: 100, y: 40, width: 1400, height: 880 }

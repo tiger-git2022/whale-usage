@@ -40,8 +40,13 @@ function displayAreaFor(display, hostRect) {
   return isRect(display) ? display : null
 }
 
-function pointInRect(px, py, r) {
-  return px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height
+function rectInside(inner, outer) {
+  return (
+    inner.x >= outer.x &&
+    inner.y >= outer.y &&
+    inner.x + inner.width <= outer.x + outer.width &&
+    inner.y + inner.height <= outer.y + outer.height
+  )
 }
 
 function overlapArea(a, b) {
@@ -104,21 +109,12 @@ function clampPetToDisplays(petRight, petBottom, d, displays, hostRect) {
   }
 
   const left = petRight - d.pet
-  const right = petRight
   const top = petBottom - d.pet
-  const bottom = petBottom + d.inset
-  const corners = [
-    [left, top],
-    [right, top],
-    [left, bottom],
-    [right, bottom],
-  ]
-  const allVisible = corners.every(([cx, cy]) => areas.some(area => pointInRect(cx, cy, area)))
-  if (allVisible) {
+  const petRect = { x: left, y: top, width: d.pet, height: d.pet + d.inset }
+  if (areas.some(area => rectInside(petRect, area))) {
     return { petRight, petBottom, clamped: false }
   }
 
-  const petRect = { x: left, y: top, width: d.pet, height: d.pet + d.inset }
   const area = pickClampArea(petRect, areas, hostRect)
   const minRight = area.x + d.pet
   const maxRight = Math.max(minRight, area.x + area.width)
