@@ -14,11 +14,11 @@ const agHistory = require('./antigravity-history')
 const stats = require('./stats')
 const composer = require('./composer')
 const limits = require('./limits')
+const position = require('./position')
 const { targetState, makeToolWindow } = require('./win32')
 
 // The widget window at 100% size: the character sits at its bottom-right, the bubble above it.
 // The page is zoomed by settings.scale, so these all scale together.
-const BASE = { w: 320, h: 580, inset: 6, pet: 108 }
 const SCALE_MIN = 0.4
 const SCALE_MAX = 1.2
 const SIZES = [
@@ -35,7 +35,6 @@ const TARGETS = [
 const TICK_MS = 80
 const UPDATE_FIRST_CHECK_MS = 15 * 1000
 const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000
-const SNAP_DIP = 28
 
 const DEFAULT_HOST_ANCHOR = () => ({
   // Where the character's bottom-right corner sits, measured from the host window's bottom-right corner.
@@ -96,6 +95,7 @@ let cachedTarget = null
 let activeHost = 'claude' // 'claude' | 'antigravity'
 let dragging = null
 let lastBounds = null
+let lastClamped = false
 let isShown = false
 let lastHostRect = null
 let lastBoxRect = null // the input box the character sat on at the last tick (DIP), or null
@@ -180,8 +180,7 @@ function skinPath() {
 }
 
 function dims() {
-  const k = settings.scale
-  return { w: Math.round(BASE.w * k), h: Math.round(BASE.h * k), inset: BASE.inset * k, pet: BASE.pet * k }
+  return position.dims(settings.scale)
 }
 
 function toDip(rect) {
@@ -195,16 +194,7 @@ function toDip(rect) {
 
 // Window position for a given host rectangle (DIP) and the saved anchor; on the input box when it is known.
 function boundsFor(hostRect, box, host = activeHost) {
-  const d = dims()
-  const pos = anchorOf(host)
-  const petRight = box ? box.x + box.width + pos.boxAnchor.dx : hostRect.x + hostRect.width + pos.anchor.dx
-  const petBottom = box ? box.y + pos.boxAnchor.dy : hostRect.y + hostRect.height + pos.anchor.dy
-  return {
-    x: Math.round(petRight + d.inset - d.w),
-    y: Math.round(petBottom + d.inset - d.h),
-    width: d.w,
-    height: d.h,
-  }
+  return position.boundsFor(hostRect, box, anchorOf(host), dims(), screen.getAllDisplays())
 }
 
 function ensureToolWindow() {
@@ -324,9 +314,14 @@ function tick() {
   if (Boolean(box) !== Boolean(lastBoxRect)) log.info(box ? `on the input box ${JSON.stringify(box)}` : 'no input box, by the window corner')
   if (!dragging) {
     const b = boundsFor(hostRect, box, host)
+    if (b.clamped !== lastClamped) {
+      lastClamped = b.clamped
+      if (b.clamped) log.info('pet position clamped to visible display', JSON.stringify({ x: b.x, y: b.y, host }))
+    }
     if (!lastBounds || b.x !== lastBounds.x || b.y !== lastBounds.y || b.width !== lastBounds.width) {
-      win.setBounds(b)
-      lastBounds = b
+      const nextBounds = { x: b.x, y: b.y, width: b.width, height: b.height }
+      win.setBounds(nextBounds)
+      lastBounds = nextBounds
     }
   }
   lastHostRect = hostRect
@@ -337,22 +332,7 @@ function tick() {
 
 // Snaps the character flush to the host's left or right edge when dropped close to it.
 function anchorFromDrop(bounds) {
-  const c = lastHostRect
-  const d = dims()
-  let petRight = bounds.x + d.w - d.inset
-  const petBottom = bounds.y + d.h - d.inset
-  if (lastBoxRect) {
-    const box = lastBoxRect
-    const right = box.x + box.width
-    if (Math.abs(petRight - right) < SNAP_DIP) petRight = right
-    let dy = petBottom - box.y
-    if (Math.abs(dy - DEFAULTS.boxAnchor.dy) < SNAP_DIP) dy = DEFAULTS.boxAnchor.dy
-    return { boxAnchor: { dx: Math.round(petRight - right), dy: Math.round(dy) } }
-  }
-  const right = c.x + c.width
-  if (Math.abs(petRight - right) < SNAP_DIP) petRight = right
-  if (Math.abs(petRight - d.pet - c.x) < SNAP_DIP) petRight = c.x + d.pet
-  return { anchor: { dx: Math.round(petRight - right), dy: Math.round(petBottom - (c.y + c.height)) } }
+  return position.anchorFromDrop(bounds, lastHostRect, lastBoxRect, dims(), DEFAULTS.boxAnchor)
 }
 
 let lastUsageText = null
@@ -1004,19 +984,24 @@ ipcMain.on('mouse-over-pet', (_e, over) => {
 ipcMain.on('drag-start', () => {
   const [x, y] = win.getPosition()
   const cursor = screen.getCursorScreenPoint()
-  dragging = { x, y, cx: cursor.x, cy: cursor.y }
+  dragging = { x, y, cx: cursor.x, cy: cursor.y, moved: false }
 })
 
 ipcMain.on('drag-move', () => {
   if (!dragging) return
   const cursor = screen.getCursorScreenPoint()
   const d = dims()
-  win.setBounds({
+  const raw = {
     x: dragging.x + cursor.x - dragging.cx,
     y: dragging.y + cursor.y - dragging.cy,
     width: d.w,
     height: d.h,
-  })
+  }
+  const clamped = position.clampWindowBounds(raw, d, screen.getAllDisplays(), lastHostRect)
+  if (cursor.x !== dragging.cx || cursor.y !== dragging.cy || clamped.x !== dragging.x || clamped.y !== dragging.y) {
+    dragging.moved = true
+  }
+  win.setBounds({ x: clamped.x, y: clamped.y, width: clamped.width, height: clamped.height })
 })
 
 ipcMain.on('open-menu', () => openMenu())
@@ -1027,9 +1012,9 @@ ipcMain.on('select-group', (_e, groupId) => setAntigravityGroup(groupId))
 
 ipcMain.on('select-task', (_e, cascadeId) => setAntigravityTask(cascadeId))
 
-ipcMain.on('drag-end', () => {
+ipcMain.on('drag-end', (_e, commit = true) => {
   if (!dragging) return
-  if (lastHostRect) {
+  if (commit !== false && dragging.moved && lastHostRect) {
     const updated = anchorFromDrop(win.getBounds())
     Object.assign(anchorOf(activeHost), updated)
     if (activeHost === 'claude') Object.assign(settings, updated)
