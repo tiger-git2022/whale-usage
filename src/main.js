@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Notification, Tray, dialog, ipcMain, nativeImage, screen, shell } = require('electron')
+const { app, BrowserWindow, Notification, Tray, dialog, globalShortcut, ipcMain, nativeImage, screen, shell } = require('electron')
 const { execFile } = require('child_process')
 const fs = require('fs')
 const os = require('os')
@@ -15,6 +15,7 @@ const stats = require('./stats')
 const composer = require('./composer')
 const limits = require('./limits')
 const position = require('./position')
+const visibility = require('./visibility')
 const { targetState, makeToolWindow } = require('./win32')
 
 // The widget window at 100% size: the character sits at its bottom-right, the bubble above it.
@@ -55,6 +56,7 @@ const DEFAULTS = {
   closeLimitBanner: true, // press the close button of Claude's "approaching your weekly limit" banner
   scale: 0.7,
   showWhen: 'front', // 'front': only while the target app is active; 'open': whenever it is not minimized
+  toggleShortcut: visibility.DEFAULT_TOGGLE_SHORTCUT, // global shortcut to temporarily hide/show the pet (empty to disable)
   sound: true,
   notifyWait: true, // bubble and sound when a session waits for an answer or an approval
   notifyTurn: true, // bubble and sound when a turn ends having used at least 1% of a window
@@ -97,6 +99,8 @@ let dragging = null
 let lastBounds = null
 let lastClamped = false
 let isShown = false
+let manuallyHidden = false // runtime-only toggle so users can hide the pet while reading text
+let registeredToggleShortcut = ''
 let lastHostRect = null
 let lastBoxRect = null // the input box the character sat on at the last tick (DIP), or null
 let targetSeen = null // `${host}:${hwnd}` for logging when the followed window appears or changes
@@ -214,6 +218,37 @@ function setShown(show) {
   else win.hide()
 }
 
+function setManuallyHidden(next, reason = '') {
+  const hidden = Boolean(next)
+  if (hidden === manuallyHidden) return
+  manuallyHidden = hidden
+  if (hidden) {
+    dragging = null
+    setShown(false)
+  }
+  log.info(hidden ? 'pet hidden' : 'pet shown', reason || '')
+  rebuildTray()
+  if (!hidden) tick()
+}
+
+function registerToggleShortcut() {
+  globalShortcut.unregisterAll()
+  registeredToggleShortcut = ''
+  const shortcut = visibility.normalizeShortcut(settings.toggleShortcut)
+  if (!shortcut) return
+  try {
+    const ok = globalShortcut.register(shortcut, () => setManuallyHidden(!manuallyHidden, 'shortcut'))
+    if (ok) {
+      registeredToggleShortcut = shortcut
+      log.info('registered toggle shortcut:', shortcut)
+    } else {
+      log.warn('could not register toggle shortcut (already in use):', shortcut)
+    }
+  } catch (err) {
+    log.warn('invalid toggle shortcut:', shortcut, err.message)
+  }
+}
+
 function setActiveHost(nextHost) {
   if (!nextHost || nextHost === activeHost) return
   activeHost = nextHost
@@ -253,9 +288,28 @@ function tick() {
   if (host !== activeHost) setActiveHost(host)
 
   const hostRect = toDip(state.rect)
-  const inFront = state.hostInFront || state.selfInFront || dragging
-  const show = settings.showWhen === 'open' || process.env.WHALE_FORCE_SHOW === '1' ? true : Boolean(inFront)
-  antigravity.setContextForeground(host === 'antigravity' && show)
+  const forceShow = process.env.WHALE_FORCE_SHOW === '1'
+  const hostVisible = visibility.shouldShowPet({
+    hasHost: true,
+    minimized: false,
+    hostInFront: state.hostInFront,
+    selfInFront: state.selfInFront,
+    dragging: Boolean(dragging),
+    showWhen: settings.showWhen,
+    hidden: false,
+    forceShow,
+  })
+  const show = visibility.shouldShowPet({
+    hasHost: true,
+    minimized: false,
+    hostInFront: state.hostInFront,
+    selfInFront: state.selfInFront,
+    dragging: Boolean(dragging),
+    showWhen: settings.showWhen,
+    hidden: manuallyHidden,
+    forceShow,
+  })
+  antigravity.setContextForeground(host === 'antigravity' && hostVisible)
 
   // Only inspect UIA while the character shows, so a background window is left alone
   const wantBox = settings.snapToBox
@@ -511,10 +565,10 @@ function trayIcon() {
   return nativeImage.createFromPath(fs.existsSync(file) ? file : APP_ICON)
 }
 
-// The tray tooltip follows a running update and the currently followed host.
+// The tray tooltip follows a running update, hidden state, and the currently followed host.
 function rebuildTray() {
-  const hostText = activeHost === 'antigravity' ? 'Antigravity 额度' : 'Claude 额度'
-  tray.setToolTip(updateProgress ? `Whale Usage：${updateProgress}` : `Whale Usage：${hostText}`)
+  if (!tray) return
+  tray.setToolTip(visibility.trayTooltip({ updateProgress, hidden: manuallyHidden, activeHost }))
 }
 
 function setSetting(key, value) {
@@ -622,6 +676,13 @@ function openMenu(at) {
     { type: 'separator' },
     { type: 'item', id: 'bubble', icon: 'E8BD', text: '显示额度气泡' },
     {
+      type: 'item',
+      id: 'toggle-hide',
+      icon: manuallyHidden ? 'E7B3' : 'ED1A',
+      text: manuallyHidden ? '显示鲸鱼' : '暂时隐藏鲸鱼',
+      shortcut: registeredToggleShortcut || undefined,
+    },
+    {
       type: 'chips',
       icon: 'E737',
       text: '跟随',
@@ -669,7 +730,11 @@ function openMenu(at) {
 
   const handlers = {
     update: () => promptUpdate(pendingUpdate),
-    bubble: () => win.webContents.send('show-bubble'),
+    bubble: () => {
+      if (manuallyHidden) setManuallyHidden(false, 'bubble')
+      win.webContents.send('show-bubble')
+    },
+    'toggle-hide': () => setManuallyHidden(!manuallyHidden, 'menu'),
     'show:front': () => setSetting('showWhen', 'front'),
     'show:open': () => setSetting('showWhen', 'open'),
     'skin:pick': chooseSkin,
@@ -690,6 +755,7 @@ function openMenu(at) {
       }
       saveSettings()
       lastBounds = null
+      if (manuallyHidden) setManuallyHidden(false, 'reset')
     },
     sound: () => {
       setSetting('sound', !settings.sound)
@@ -1058,9 +1124,13 @@ if (finishing) {
     createWindow()
     tray = new Tray(trayIcon())
     tray.setToolTip('Whale Usage：订阅额度')
-    tray.on('click', () => win.webContents.send('show-bubble'))
+    tray.on('click', () => {
+      if (manuallyHidden) setManuallyHidden(false, 'tray')
+      else win.webContents.send('show-bubble')
+    })
     tray.on('right-click', () => openMenu())
     rebuildTray()
+    registerToggleShortcut()
     stats.init({
       iconPath: APP_ICON,
       getConfig: () => ({
@@ -1104,6 +1174,7 @@ if (finishing) {
     scheduleUpdateChecks()
   })
   app.on('will-quit', () => {
+    globalShortcut.unregisterAll()
     stats.close()
     composer.stop()
     antigravity.stop()
