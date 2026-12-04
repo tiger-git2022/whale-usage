@@ -27,9 +27,9 @@ const DEFAULT_INTERVAL_SEC = 60
 const ERROR_RETRY_MS = 2 * 60 * 1000
 const CMD_TIMEOUT_MS = 15 * 1000
 const REFRESH_COOLDOWN_MS = 5 * 1000
-const CONTEXT_ACTIVE_INTERVAL_MS = 5 * 1000
-const CONTEXT_IDLE_INTERVAL_MS = 30 * 1000
-const CONTEXT_REFRESH_COOLDOWN_MS = 1500
+const TASK_ACTIVE_INTERVAL_MS = 15 * 1000
+const TASK_IDLE_INTERVAL_MS = 60 * 1000
+const TASK_REFRESH_COOLDOWN_MS = 3000
 const LOCAL_DISCOVERY_TIMEOUT_MS = 8 * 1000
 const LOCAL_RPC_TIMEOUT_MS = 1500
 const QUOTA_SUMMARY_PATH = '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary'
@@ -1010,21 +1010,9 @@ function buildRendererPayload({
   overrideGroup = 'auto',
   quotaStatus = 'empty',
   quotaError = null,
-  tasks = null,
-  tasksUpdatedAt = null,
-  pinnedTaskId = null,
-  uiConversationId = null,
-  uiConversationTitles = null,
-  hookConversationId = null,
-  contextEnabled = true,
 }) {
   const groups = usage?.groups || []
-  const rawTasks = contextEnabled && Array.isArray(tasks) ? tasks : []
-  const resolvedTask = contextEnabled
-    ? context.resolveActiveTask(rawTasks, { pinnedTaskId, uiConversationId, uiConversationTitles, hookConversationId })
-    : null
-  const taskFallbackModel = resolvedTask ? resolvedTask.modelLabel || resolvedTask.model || null : null
-  const effectiveModel = activeModel || usage?.activeModel || taskFallbackModel || null
+  const effectiveModel = activeModel || usage?.activeModel || null
   const chosen = resolveActiveGroup(groups, effectiveModel, overrideGroup)
   const orderedGroups = chosen
     ? [chosen, ...groups.filter(g => g.id !== chosen.id)].map(g => ({ ...g, active: g.id === chosen.id }))
@@ -1032,16 +1020,10 @@ function buildRendererPayload({
   const limits = chosen
     ? chosen.limits.map(l => ({ ...l, groupId: chosen.id, groupLabel: chosen.label, shortLabel: chosen.shortLabel, color: chosen.color }))
     : []
-  const normalizedTasks = rawTasks.map(task => ({
-    ...task,
-    active: Boolean(resolvedTask && task.cascadeId === resolvedTask.cascadeId),
-    pinned: Boolean(pinnedTaskId && task.cascadeId === pinnedTaskId),
-  }))
-  const activeTask = normalizedTasks.find(t => t.active) || null
   return {
     host: 'antigravity',
     hostLabel: 'Antigravity',
-    updatedAt: usage?.updatedAt || tasksUpdatedAt || null,
+    updatedAt: usage?.updatedAt || null,
     activeModel: effectiveModel,
     activeGroup: chosen?.id || null,
     activeGroupLabel: chosen?.label || null,
@@ -1050,11 +1032,6 @@ function buildRendererPayload({
     quotaError,
     limits,
     groups: orderedGroups,
-    contextEnabled: Boolean(contextEnabled),
-    pinnedTaskId: pinnedTaskId || null,
-    tasks: normalizedTasks,
-    activeTask,
-    tasksUpdatedAt: tasksUpdatedAt || null,
   }
 }
 
@@ -1113,57 +1090,55 @@ let loggingIn = false
 let lastRunAt = 0
 let onChange = () => {}
 
-// Per-task context window poller (reads local language_server trajectories & GM metadata).
+// Per-conversation cumulative token poller (reads official language_server trajectories & GM metadata
+// for the standalone Antigravity usage statistics window).
 const contextReader = context.createContextReader({
   discoverServers: discoverLanguageServers,
   requestJson: requestLocalJson,
   log,
 })
-let contextEnabled = true
-let contextForeground = false
-let contextTimer = null
-let contextRunning = false
-let contextRefreshPending = false
-let lastContextRunAt = 0
+let taskForeground = false
+let taskTimer = null
+let taskRunning = false
+let taskRefreshPending = false
+let lastTaskRunAt = 0
 let latestTasks = []
 let latestTasksUpdatedAt = null
 let lastTasksSig = ''
-let focusedTaskId = null
-let pinnedTaskId = null
 
 function tasksSignature(list) {
   return (list || [])
     .map(
       t =>
-        `${t.cascadeId}:${t.stepCount}:${t.status}:${t.contextUsed}:${t.contextLimit}:${t.model}:${t.title}:${t.cumulative?.calls || 0}:${t.cumulative?.totalTokens || 0}`,
+        `${t.cascadeId}:${t.stepCount}:${t.status}:${t.model}:${t.title}:${t.cumulative?.calls || 0}:${t.cumulative?.totalTokens || 0}`,
     )
     .join('|')
 }
 
-function scheduleNextContext(delay) {
-  clearTimeout(contextTimer)
-  if (!contextEnabled) return
-  contextTimer = setTimeout(() => runContextOnce(), delay)
+function scheduleNextTasks(delay) {
+  clearTimeout(taskTimer)
+  if (!enabled) return
+  taskTimer = setTimeout(() => runTasksOnce(), delay)
 }
 
-function runContextOnce({ force = false } = {}) {
-  if (!contextEnabled || process.platform !== 'win32') return
+function runTasksOnce({ force = false } = {}) {
+  if (!enabled || process.platform !== 'win32') return
   const now = Date.now()
-  if (contextRunning) {
-    if (force) contextRefreshPending = true
+  if (taskRunning) {
+    if (force) taskRefreshPending = true
     return
   }
-  if (!force && now - lastContextRunAt < CONTEXT_REFRESH_COOLDOWN_MS) return
-  contextRunning = true
-  contextRefreshPending = false
-  lastContextRunAt = now
-  clearTimeout(contextTimer)
+  if (!force && now - lastTaskRunAt < TASK_REFRESH_COOLDOWN_MS) return
+  taskRunning = true
+  taskRefreshPending = false
+  lastTaskRunAt = now
+  clearTimeout(taskTimer)
 
   contextReader
-    .readTasks({ preferredEndpoint: latestEndpointInfo, focusedTaskId, pinnedTaskId, now })
+    .readTasks({ preferredEndpoint: latestEndpointInfo, includeHistoryList: false, includeRecentSubagents: true, now })
     .then(result => {
-      contextRunning = false
-      if (!contextEnabled) return
+      taskRunning = false
+      if (!enabled) return
       if (result.ok) {
         if (result.endpoint) latestEndpointInfo = result.endpoint
         latestTasks = result.tasks
@@ -1177,59 +1152,36 @@ function runContextOnce({ force = false } = {}) {
         latestTasks = []
         latestTasksUpdatedAt = null
         lastTasksSig = ''
-        onChange()
       }
-      if (contextRefreshPending) {
-        contextRefreshPending = false
-        runContextOnce({ force: true })
+      if (taskRefreshPending) {
+        taskRefreshPending = false
+        runTasksOnce({ force: true })
         return
       }
-      scheduleNextContext(contextForeground ? CONTEXT_ACTIVE_INTERVAL_MS : CONTEXT_IDLE_INTERVAL_MS)
+      scheduleNextTasks(taskForeground ? TASK_ACTIVE_INTERVAL_MS : TASK_IDLE_INTERVAL_MS)
     })
     .catch(err => {
-      contextRunning = false
-      log.warn('antigravity task context poll failed:', err?.message || err)
-      if (contextRefreshPending) {
-        contextRefreshPending = false
-        runContextOnce({ force: true })
+      taskRunning = false
+      log.warn('antigravity task usage poll failed:', err?.message || err)
+      if (taskRefreshPending) {
+        taskRefreshPending = false
+        runTasksOnce({ force: true })
         return
       }
-      scheduleNextContext(contextForeground ? CONTEXT_ACTIVE_INTERVAL_MS * 2 : CONTEXT_IDLE_INTERVAL_MS)
+      scheduleNextTasks(taskForeground ? TASK_ACTIVE_INTERVAL_MS * 2 : TASK_IDLE_INTERVAL_MS)
     })
 }
 
-function setFocusedTaskId(id) {
-  const next = typeof id === 'string' && id.trim() ? id.trim() : null
-  if (next === focusedTaskId) return
-  focusedTaskId = next
-  if (!contextEnabled || !next) return
-  const existing = latestTasks.find(t => t.cascadeId === next)
-  if (!existing || !existing.hasContext) {
-    runContextOnce({ force: true })
-  }
-}
-
-function setPinnedTaskId(id) {
-  const next = typeof id === 'string' && id.trim() ? id.trim() : null
-  if (next === pinnedTaskId) return
-  pinnedTaskId = next
-  if (!contextEnabled || !next) return
-  const existing = latestTasks.find(t => t.cascadeId === next)
-  if (!existing) {
-    runContextOnce({ force: true })
-  }
-}
-
-function setContextForeground(inFront) {
+function setForeground(inFront) {
   const next = Boolean(inFront)
-  if (next === contextForeground) return
-  contextForeground = next
-  if (!contextEnabled) return
+  if (next === taskForeground) return
+  taskForeground = next
+  if (!enabled) return
   if (next) {
-    if (Date.now() - lastContextRunAt >= CONTEXT_REFRESH_COOLDOWN_MS) runContextOnce({ force: true })
-    else scheduleNextContext(CONTEXT_ACTIVE_INTERVAL_MS)
+    if (Date.now() - lastTaskRunAt >= TASK_REFRESH_COOLDOWN_MS) runTasksOnce({ force: true })
+    else scheduleNextTasks(TASK_ACTIVE_INTERVAL_MS)
   } else {
-    scheduleNextContext(CONTEXT_IDLE_INTERVAL_MS)
+    scheduleNextTasks(TASK_IDLE_INTERVAL_MS)
   }
 }
 
@@ -1559,42 +1511,39 @@ function start(changed, options = {}) {
   configure(options, { runImmediately: true })
 }
 
-function configure({ cmd, intervalSec, isEnabled, isContextEnabled } = {}, { runImmediately = false } = {}) {
+function configure({ cmd, intervalSec, isEnabled } = {}, { runImmediately = false } = {}) {
   if (typeof cmd === 'string') command = cmd.trim()
   if (typeof intervalSec === 'number' && intervalSec >= 10) intervalMs = intervalSec * 1000
   if (typeof isEnabled === 'boolean') enabled = isEnabled
-  if (typeof isContextEnabled === 'boolean') contextEnabled = isContextEnabled
   clearTimeout(timer)
-  clearTimeout(contextTimer)
-  if (!contextEnabled) {
-    latestTasks = []
-    latestTasksUpdatedAt = null
-    lastTasksSig = ''
-    contextReader.clearCache()
-    onChange()
-  } else if (runImmediately) {
-    runContextOnce({ force: true })
-  } else {
-    scheduleNextContext(contextForeground ? CONTEXT_ACTIVE_INTERVAL_MS : CONTEXT_IDLE_INTERVAL_MS)
-  }
+  clearTimeout(taskTimer)
   if (!enabled) {
     status = 'disabled'
     latestQuota = null
     latestSource = null
     nativeError = null
     lastError = null
+    latestTasks = []
+    latestTasksUpdatedAt = null
+    lastTasksSig = ''
+    contextReader.clearCache()
     onChange()
     return
   }
-  if (runImmediately) runOnce({ force: true })
-  else scheduleNext(intervalMs)
+  if (runImmediately) {
+    runOnce({ force: true })
+    runTasksOnce({ force: true })
+  } else {
+    scheduleNext(intervalMs)
+    scheduleNextTasks(taskForeground ? TASK_ACTIVE_INTERVAL_MS : TASK_IDLE_INTERVAL_MS)
+  }
 }
 
 function stop() {
   clearTimeout(timer)
   timer = null
-  clearTimeout(contextTimer)
-  contextTimer = null
+  clearTimeout(taskTimer)
+  taskTimer = null
 }
 
 module.exports = {
@@ -1632,15 +1581,13 @@ module.exports = {
   stop,
   login,
   logout,
-  setContextForeground,
-  setFocusedTaskId,
-  setPinnedTaskId,
-  refreshTasksNow: () => runContextOnce({ force: true }),
+  setForeground,
+  refreshTasksNow: () => runTasksOnce({ force: true }),
   refreshNow: () => {
     runOnce({ force: true })
-    runContextOnce({ force: true })
+    runTasksOnce({ force: true })
   },
-  state: () => ({ status, error: lastError, command, enabled, contextEnabled, source: latestSource, nativeError }),
+  state: () => ({ status, error: lastError, command, enabled, source: latestSource, nativeError }),
   latest: () => latestQuota,
   latestTasks: () => ({ tasks: latestTasks, updatedAt: latestTasksUpdatedAt }),
   context,
