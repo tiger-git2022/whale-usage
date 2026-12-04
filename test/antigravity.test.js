@@ -252,17 +252,11 @@ test('buildRendererPayload puts active group first and exposes its limits for pe
   assert.strictEqual(payload.limits.length, 1)
   assert.strictEqual(payload.limits[0].percentUsed, 74)
   assert.strictEqual(payload.limits[0].shortLabel, 'Cla')
+  assert.strictEqual('tasks' in payload, false)
+  assert.strictEqual('activeTask' in payload, false)
+  assert.strictEqual('contextEnabled' in payload, false)
 
-  // Falls back to activeTask.modelLabel when UI/hook activeModel is unavailable,
-  // while still letting an explicit UI activeModel override the task's last model.
-  const tasks = [
-    { cascadeId: 't1', title: 'Claude task', isRunning: true, isSubagent: false, modelLabel: 'Claude Opus 5.5 (High)' },
-  ]
-  const fallbackPayload = buildRendererPayload({ usage, activeModel: null, tasks })
-  assert.strictEqual(fallbackPayload.activeModel, 'Claude Opus 5.5 (High)')
-  assert.strictEqual(fallbackPayload.activeGroup, 'claude')
-
-  const uiOverridePayload = buildRendererPayload({ usage, activeModel: 'Gemini 4 Neon High', tasks })
+  const uiOverridePayload = buildRendererPayload({ usage, activeModel: 'Gemini 4 Neon High' })
   assert.strictEqual(uiOverridePayload.activeModel, 'Gemini 4 Neon High')
   assert.strictEqual(uiOverridePayload.activeGroup, 'gemini_pro')
 })

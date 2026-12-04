@@ -876,7 +876,14 @@ function createContextReader({ discoverServers, requestJson, log } = {}) {
     }
   }
 
-  async function readTasks({ preferredEndpoint = null, focusedTaskId = null, pinnedTaskId = null, now = Date.now() } = {}) {
+  async function readTasks({
+    preferredEndpoint = null,
+    focusedTaskId = null,
+    pinnedTaskId = null,
+    includeHistoryList = true,
+    includeRecentSubagents = false,
+    now = Date.now(),
+  } = {}) {
     const probed = await probeTrajectories(preferredEndpoint)
     if (!probed) return { ok: false, tasks: [] }
 
@@ -887,7 +894,8 @@ function createContextReader({ discoverServers, requestJson, log } = {}) {
     const mainTrajectoryCount = trajectoryTasks.filter(t => !t.isSubagent).length
     const priorityIds = [...new Set([focusedTaskId, pinnedTaskId].filter(id => typeof id === 'string' && id.trim()).map(id => id.trim()))]
     const needConvList =
-      mainTrajectoryCount < MAX_TASKS || priorityIds.some(id => !trajectoryTasks.some(t => t.cascadeId === id))
+      (includeHistoryList && mainTrajectoryCount < MAX_TASKS) ||
+      priorityIds.some(id => !trajectoryTasks.some(t => t.cascadeId === id))
 
     let allTasks = trajectoryTasks
     if (needConvList) {
@@ -901,8 +909,16 @@ function createContextReader({ discoverServers, requestJson, log } = {}) {
       if (convTasks.length > 0) allTasks = mergeTaskSummaries(trajectoryTasks, convTasks)
     }
 
-    // Keep main tasks + any currently running subagents; drop idle/historical subagents to stay focused.
-    const visible = allTasks.filter(t => !t.isSubagent || t.isRunning).slice(0, MAX_TASKS)
+    // Keep main tasks + running subagents (and recently finished subagents when collecting stats).
+    const recentSubagentCutoff = now - 10 * 60 * 1000
+    const visible = allTasks
+      .filter(
+        t =>
+          !t.isSubagent ||
+          t.isRunning ||
+          (includeRecentSubagents && t.lastModifiedMs >= recentSubagentCutoff),
+      )
+      .slice(0, MAX_TASKS)
 
     // Always include the currently viewed (focused) or pinned conversation even if it is an older historical chat.
     for (const id of priorityIds) {

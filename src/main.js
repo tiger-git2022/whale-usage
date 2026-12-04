@@ -67,8 +67,6 @@ const DEFAULTS = {
   antigravityQuotaCommand: antigravity.DEFAULT_COMMAND,
   antigravityQuotaIntervalSec: antigravity.DEFAULT_INTERVAL_SEC,
   antigravityGroupOverride: 'auto', // 'auto' follows active model, or a specific group id
-  antigravityContextEnabled: true, // show per-task context window usage in Antigravity mode
-  antigravityPinnedTaskId: null, // optional cascadeId pinned by clicking a task card
   antigravityHistoryDir: null, // optional custom/OneDrive folder for multi-device Antigravity history
   deviceId: null, // stable local machine identifier for multi-device stats
   deviceName: null, // human-readable device alias (defaults to os.hostname())
@@ -109,8 +107,6 @@ let updateProgress = null // text while an update downloads
 let weeklyPercent = null // Claude's highest weekly window's use, from the last usage read, or null
 let lastUiModel = null // latest model name read from Antigravity via UI Automation
 let lastUiModelAt = 0 // timestamp when lastUiModel was observed
-let lastUiConversationId = null // latest conversation UUID read from Antigravity via UI Automation
-let lastUiConversationTitles = [] // fallback title candidates when Document URL has no UUID
 let lastUiUsageSignature = null // latest "使用情况" panel snapshot read via UI Automation
 let lastAntigravityPayload = null // latest renderer payload for Antigravity (for menu chips)
 
@@ -275,12 +271,9 @@ function tick() {
     targetSeen = seen
     lastUiModel = null
     lastUiModelAt = 0
-    lastUiConversationId = null
-    lastUiConversationTitles = []
-    antigravity.setFocusedTaskId(null)
   }
   if (!state.window || state.minimized) {
-    antigravity.setContextForeground(false)
+    antigravity.setForeground(false)
     return setShown(false)
   }
 
@@ -309,7 +302,7 @@ function tick() {
     hidden: manuallyHidden,
     forceShow,
   })
-  antigravity.setContextForeground(host === 'antigravity' && hostVisible)
+  antigravity.setForeground(host === 'antigravity' && hostVisible)
 
   // Only inspect UIA while the character shows, so a background window is left alone
   const wantBox = settings.snapToBox
@@ -331,21 +324,6 @@ function tick() {
       lastUiModel = uiModel
       lastUiModelAt = Date.now()
       sendUsage()
-    }
-    const uiConv = composer.conversationOf(state.window.hwnd)
-    if (uiConv) {
-      const nextId = uiConv.id || null
-      const nextTitles = Array.isArray(uiConv.titles) ? uiConv.titles : []
-      const idChanged = nextId !== lastUiConversationId
-      const titlesChanged = nextTitles.join('|') !== lastUiConversationTitles.join('|')
-      if (idChanged || titlesChanged) {
-        if (idChanged) log.info('antigravity ui conversation:', nextId || '(none)')
-        else if (!nextId && nextTitles.length > 0) log.info('antigravity ui conversation titles:', nextTitles.slice(0, 3).join(' | '))
-        lastUiConversationId = nextId
-        lastUiConversationTitles = nextTitles
-        antigravity.setFocusedTaskId(nextId)
-        sendUsage()
-      }
     }
     const uiTexts = composer.usageTextsOf(state.window.hwnd)
     if (uiTexts && antigravity.state().source !== 'native') {
@@ -442,20 +420,12 @@ function readAntigravityUsage() {
     hookUpdatedAt: hookState?.updatedAt,
     usageModel: merged?.activeModel,
   })
-  const taskSnapshot = antigravity.latestTasks()
   const payload = antigravity.buildRendererPayload({
     usage: merged,
     activeModel,
     overrideGroup: settings.antigravityGroupOverride || 'auto',
     quotaStatus: pollerState.status,
     quotaError: pollerState.error,
-    tasks: taskSnapshot.tasks,
-    tasksUpdatedAt: taskSnapshot.updatedAt,
-    pinnedTaskId: settings.antigravityPinnedTaskId || null,
-    uiConversationId: lastUiConversationId,
-    uiConversationTitles: lastUiConversationTitles,
-    hookConversationId: hookState?.conversationId || null,
-    contextEnabled: settings.antigravityContextEnabled !== false,
   })
   lastAntigravityPayload = payload
   return payload
@@ -465,17 +435,12 @@ function readAntigravityUsage() {
 function sendUsage() {
   if (!win || win.isDestroyed()) return
   const payload = activeHost === 'antigravity' ? readAntigravityUsage() : readClaudeUsage()
-  const taskNote =
-    payload.host === 'antigravity' && payload.activeTask && payload.activeTask.hasContext
-      ? ` | ctx:${Math.round(payload.activeTask.usagePercent)}% (${payload.tasks.length} tasks)`
-      : ''
   const summary =
     payload.host === 'antigravity'
       ? `antigravity[${payload.activeModel || 'auto'} -> ${payload.activeGroup || '-'}] ` +
         (payload.groups || [])
           .map(g => `${g.id}:${g.limits.map(l => `${Math.round(l.percentUsed)}%`).join('/')}`)
-          .join(', ') +
-        taskNote
+          .join(', ')
       : `claude ` + (payload.limits || []).map(l => `${l.kind} ${Math.round(l.percentUsed)}%`).join(', ')
   if (summary !== lastUsageText) log.info('usage', summary)
   lastUsageText = summary
@@ -585,12 +550,6 @@ function setTarget(target) {
 
 function setAntigravityGroup(groupId) {
   setSetting('antigravityGroupOverride', groupId || 'auto')
-  sendUsage()
-}
-
-function setAntigravityTask(cascadeId) {
-  setSetting('antigravityPinnedTaskId', cascadeId || null)
-  antigravity.setPinnedTaskId(settings.antigravityPinnedTaskId || null)
   sendUsage()
 }
 
@@ -710,7 +669,6 @@ function openMenu(at) {
       ? [
           antigravityQuotaEntry(),
           { type: 'item', id: 'ag:stats', icon: 'E9D2', text: '反重力用量统计…' },
-          { type: 'item', id: 'ag:context', icon: 'E8FD', text: '显示反重力任务上下文', checked: settings.antigravityContextEnabled !== false },
           ...agGroupChips,
         ]
       : []),
@@ -780,16 +738,9 @@ function openMenu(at) {
           cmd: settings.antigravityQuotaCommand,
           intervalSec: settings.antigravityQuotaIntervalSec,
           isEnabled: settings.antigravityQuotaEnabled,
-          isContextEnabled: settings.antigravityContextEnabled !== false,
         },
         { runImmediately: settings.antigravityQuotaEnabled },
       )
-    },
-    'ag:context': () => {
-      const next = settings.antigravityContextEnabled === false
-      setSetting('antigravityContextEnabled', next)
-      antigravity.configure({ isContextEnabled: next }, { runImmediately: next })
-      sendUsage()
     },
     'ag:group:auto': () => setAntigravityGroup('auto'),
     autostart: () => setAutoStart(!autoStart),
@@ -1076,8 +1027,6 @@ ipcMain.on('resize-step', (_e, direction) => setScale(settings.scale + direction
 
 ipcMain.on('select-group', (_e, groupId) => setAntigravityGroup(groupId))
 
-ipcMain.on('select-task', (_e, cascadeId) => setAntigravityTask(cascadeId))
-
 ipcMain.on('drag-end', (_e, commit = true) => {
   if (!dragging) return
   if (commit !== false && dragging.moved && lastHostRect) {
@@ -1156,7 +1105,6 @@ if (finishing) {
     webusage.start(() => {
       if (activeHost === 'claude') sendUsage()
     })
-    antigravity.setPinnedTaskId(settings.antigravityPinnedTaskId || null)
     antigravity.start(
       () => {
         recordAntigravityHistory()
@@ -1166,7 +1114,6 @@ if (finishing) {
         cmd: settings.antigravityQuotaCommand,
         intervalSec: settings.antigravityQuotaIntervalSec,
         isEnabled: settings.antigravityQuotaEnabled,
-        isContextEnabled: settings.antigravityContextEnabled !== false,
       },
     )
     watchSessions()

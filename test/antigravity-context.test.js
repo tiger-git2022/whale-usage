@@ -15,7 +15,6 @@ const {
   resolveActiveTask,
   createContextReader,
 } = require('../src/antigravity-context')
-const { buildRendererPayload, normalizeUsage } = require('../src/antigravity')
 
 test('inferContextLimit prefers live truncation threshold and falls back to model family defaults', () => {
   assert.strictEqual(inferContextLimit('MODEL_PLACEHOLDER_M532', 512000), 512000)
@@ -449,31 +448,65 @@ test('createContextReader caches unchanged tasks by stepCount+mtime and falls ba
   assert.strictEqual(gmCallsAfterThird, 3)
 })
 
-test('buildRendererPayload attaches activeTask, pinned state, and honors contextEnabled', () => {
-  const usage = normalizeUsage({
-    groups: [{ id: 'gemini', limits: [{ kind: 'five_hour', percentUsed: 12 }] }],
+test('createContextReader stats mode skips ListConversations and keeps recently finished subagents', async () => {
+  const calls = []
+  const now = Date.parse('2026-11-25T03:05:00Z')
+  const reader = createContextReader({
+    discoverServers: async () => [{ pid: 1, token: 'tok', ports: [5000] }],
+    requestJson: async ({ rpcPath, body }) => {
+      calls.push(rpcPath)
+      const parsed = JSON.parse(body || '{}')
+      if (rpcPath.endsWith('/GetAllCascadeTrajectories')) {
+        return {
+          trajectorySummaries: {
+            t1: {
+              summary: 'Main task',
+              stepCount: 10,
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              lastModifiedTime: '2026-11-25T03:04:00Z',
+            },
+            subRecent: {
+              summary: 'Recent child',
+              stepCount: 4,
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              parentCascadeId: 't1',
+              lastModifiedTime: '2026-11-25T03:03:00Z',
+            },
+            subOld: {
+              summary: 'Old child',
+              stepCount: 4,
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              parentCascadeId: 't1',
+              lastModifiedTime: '2026-11-25T02:00:00Z',
+            },
+          },
+        }
+      }
+      if (rpcPath.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+        return {
+          generatorMetadata: [
+            {
+              chatModel: {
+                model: 'MODEL_PLACEHOLDER_M532',
+                usage: { model: 'MODEL_PLACEHOLDER_M532', inputTokens: parsed.cascadeId === 'subRecent' ? '5000' : '10000', outputTokens: '100' },
+                chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+              },
+            },
+          ],
+        }
+      }
+      return null
+    },
   })
-  const tasks = [
-    { cascadeId: 'a', title: 'Task A', isRunning: true, isSubagent: false, hasContext: true, usagePercent: 34 },
-    { cascadeId: 'b', title: 'Task B', isRunning: false, isSubagent: false, hasContext: true, usagePercent: 72 },
-  ]
-  const payload = buildRendererPayload({
-    usage,
-    activeModel: 'Gemini 4 Neon (High)',
-    tasks,
-    pinnedTaskId: 'b',
-    contextEnabled: true,
-  })
-  assert.strictEqual(payload.contextEnabled, true)
-  assert.strictEqual(payload.activeTask.cascadeId, 'b')
-  assert.strictEqual(payload.activeTask.pinned, true)
-  assert.strictEqual(payload.tasks[0].active, false)
-  assert.strictEqual(payload.tasks[1].active, true)
 
-  const disabled = buildRendererPayload({ usage, tasks, contextEnabled: false })
-  assert.strictEqual(disabled.contextEnabled, false)
-  assert.deepStrictEqual(disabled.tasks, [])
-  assert.strictEqual(disabled.activeTask, null)
+  const res = await reader.readTasks({ includeHistoryList: false, includeRecentSubagents: true, now })
+  assert.strictEqual(res.ok, true)
+  assert.deepStrictEqual(
+    res.tasks.map(t => t.cascadeId),
+    ['t1', 'subRecent'],
+  )
+  assert.strictEqual(calls.some(c => c.endsWith('/ListConversations')), false)
+  assert.strictEqual(res.tasks[1].cumulative.inputTokens, 5000)
 })
 
 test('parseGeneratorMetadataTotals sums multi-turn tokens by quota pool and skips shadow M50 calls', () => {
