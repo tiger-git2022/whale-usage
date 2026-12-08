@@ -98,7 +98,7 @@ function nextToken() {
 }
 
 function scheduleNextAmbient(now = Date.now()) {
-  nextAmbientAt = now + 22_000 + Math.floor(Math.random() * 16_000)
+  nextAmbientAt = now + 12_000 + Math.floor(Math.random() * 10_000)
 }
 
 function touchActivity(now = Date.now()) {
@@ -878,18 +878,32 @@ window.whale.onUsage(next => {
 window.whale.onMotion(next => {
   motionState = next || { host: 'claude', activity: null, runningTaskCount: 0 }
   const act = motionState.activity
+  const now = Date.now()
+  if (motionState.runningTaskCount > 0 || (act && Number.isFinite(act.until) && act.until > now)) {
+    touchActivity(now)
+  }
   if (act && act.eventId && act.eventId !== lastHookEventId) {
     lastHookEventId = act.eventId
-    touchActivity()
+    touchActivity(now)
     if (act.event === 'SessionStart') triggerOneShot('wave')
     else if (act.event === 'Stop' && act.state === 'done') triggerOneShot('done')
     else if (act.event === 'Stop' && act.state === 'proud') triggerOneShot('proud')
   }
-  syncMotion()
+  syncMotion(now)
 })
 
 window.whale.onVisible(visible => {
-  windowVisible = Boolean(visible)
+  const nextVisible = Boolean(visible)
+  const returningFromHidden = nextVisible && !windowVisible
+  windowVisible = nextVisible
+  if (returningFromHidden && animatedSkin) {
+    const wasSleeping = playingActionId === 'sleeping' || Date.now() - lastInteractAt >= SLEEP_AFTER_MS
+    touchActivity()
+    if (wasSleeping) {
+      triggerOneShot('wave')
+      return
+    }
+  }
   syncMotion()
 })
 

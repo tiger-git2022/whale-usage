@@ -16,6 +16,7 @@ const {
   resolvePetMotion,
 } = require('../src/pet-motion')
 const { handleEvent } = require('../antigravity-plugin/scripts/hook')
+const { readState } = require('../src/antigravity')
 
 test('deepseek-live animated skin bundles all 29 WebM animations and fallback PNG', () => {
   const skinDir = path.join(__dirname, '..', 'skins', 'deepseek-live')
@@ -114,19 +115,21 @@ test('antigravity hook writes live activity states without creating waits for no
   process.env.ANTIGRAVITY_WHALE_DIR = tmp
   try {
     handleEvent({ hookEventName: 'PreToolUse', conversationId: 'c1', toolCall: { name: 'edit_file' } }, 2000)
-    let st = JSON.parse(fs.readFileSync(path.join(tmp, 'state.json'), 'utf8'))
+    let st = readState(path.join(tmp, 'state.json'))
     assert.equal(st.activity.state, 'coding')
     assert.equal(st.activity.tool, 'edit_file')
+    assert.equal(resolvePetMotion({ now: 2500, activity: st.activity, lastInteractAt: 0 }).id, 'coding')
     assert.ok(!fs.existsSync(path.join(tmp, 'sessions', 'c1.json')))
 
     handleEvent({ hookEventName: 'PostToolUse', conversationId: 'c1', toolCall: { name: 'run_command' }, isError: true }, 3000)
-    st = JSON.parse(fs.readFileSync(path.join(tmp, 'state.json'), 'utf8'))
+    st = readState(path.join(tmp, 'state.json'))
     assert.equal(st.activity.state, 'sweat')
     assert.ok(st.activity.errorUntil > 3000)
+    assert.equal(resolvePetMotion({ now: 3500, activity: st.activity, lastInteractAt: 0 }).id, 'error')
 
     handleEvent({ hookEventName: 'PreInvocation', conversationId: 'c1', invocationNum: 1 }, 4000)
     handleEvent({ hookEventName: 'Stop', conversationId: 'c1', terminationReason: 'NO_TOOL_CALL', executionNum: 1 }, 30_000)
-    st = JSON.parse(fs.readFileSync(path.join(tmp, 'state.json'), 'utf8'))
+    st = readState(path.join(tmp, 'state.json'))
     assert.equal(st.activity.state, 'proud')
   } finally {
     if (prevEnv === undefined) delete process.env.ANTIGRAVITY_WHALE_DIR

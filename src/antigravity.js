@@ -390,6 +390,7 @@ function readState(file = statePath()) {
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
       modelName: typeof parsed.modelName === 'string' && parsed.modelName.trim() ? parsed.modelName.trim() : null,
       conversationId: parsed.conversationId || null,
+      activity: parsed.activity && typeof parsed.activity === 'object' ? parsed.activity : null,
     }
   } catch {
     return null
