@@ -78,7 +78,8 @@ let animatedSkin = false
 let skinVideos = null
 let windowVisible = true
 let activeVideoIndex = 0
-let currentClipKey = ''
+let activeClipKey = ''
+let loadingClipKey = ''
 let playingActionId = null
 let playingToken = 0
 let motionState = { host: 'claude', activity: null, runningTaskCount: 0 }
@@ -205,12 +206,15 @@ function stopVideos() {
     v.removeAttribute('src')
     v.load()
   }
-  currentClipKey = ''
+  activeClipKey = ''
+  loadingClipKey = ''
   playingActionId = null
 }
 
-function showVideoSlot(slotIndex) {
+function showVideoSlot(slotIndex, key) {
   activeVideoIndex = slotIndex
+  activeClipKey = key
+  if (loadingClipKey === key) loadingClipKey = ''
   for (let i = 0; i < videoSlots.length; i++) {
     const active = i === slotIndex
     videoSlots[i].classList.toggle('active', active)
@@ -222,6 +226,7 @@ function showVideoSlot(slotIndex) {
 function syncMotion(now = Date.now()) {
   if (!animatedSkin || !skinVideos) return
   if (!windowVisible) {
+    loadingClipKey = ''
     for (const v of videoSlots) v.pause()
     return
   }
@@ -232,13 +237,14 @@ function syncMotion(now = Date.now()) {
   if (!url) return
 
   const key = `${resolvedId}:${target.loop ? 'loop' : target.token}`
-  if (key === currentClipKey) {
+  if (key === activeClipKey) {
     const cur = videoSlots[activeVideoIndex]
     if (cur.paused && cur.readyState >= 2) cur.play().catch(() => {})
     return
   }
+  if (key === loadingClipKey) return
 
-  currentClipKey = key
+  loadingClipKey = key
   playingActionId = resolvedId
 
   const nextIndex = 1 - activeVideoIndex
@@ -247,16 +253,16 @@ function syncMotion(now = Date.now()) {
   nextVideo.onended = target.loop
     ? null
     : () => {
-        if (currentClipKey !== key) return
+        if (activeClipKey !== key) return
         if (oneShot && oneShot.token === target.token) oneShot = null
         if (ambientClip && ambientClip.token === target.token) ambientClip = null
         syncMotion(Date.now())
       }
 
   const activate = () => {
-    if (currentClipKey !== key || !animatedSkin || !windowVisible) return
+    if (loadingClipKey !== key || !animatedSkin || !windowVisible) return
     nextVideo.play().catch(() => {})
-    showVideoSlot(nextIndex)
+    showVideoSlot(nextIndex, key)
   }
 
   if (nextVideo.dataset.src === url && nextVideo.readyState >= 2) {
@@ -286,7 +292,8 @@ function applyAnimatedConfig(config) {
   videoLayer.classList.toggle('hidden', !animatedSkin)
   if (animatedSkin) {
     avatar.classList.remove('hidden-by-video')
-    currentClipKey = ''
+    activeClipKey = ''
+    loadingClipKey = ''
     touchActivity()
     syncMotion()
   } else {

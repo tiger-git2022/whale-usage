@@ -77,6 +77,18 @@ html, body {
   top: -32px;
   bottom: 0;
 }
+#pet.animated #avatar {
+  position: absolute;
+  top: auto;
+  bottom: -14px;
+  left: 50%;
+  width: 327px;
+  height: 184px;
+  max-width: none;
+  object-fit: contain;
+  object-position: center bottom;
+  transform: translateX(-50%);
+}
 #pet.animated #avatar.hidden-by-video {
   opacity: 0;
 }
@@ -94,10 +106,9 @@ html, body {
   position: absolute;
   bottom: -14px;
   left: 50%;
+  width: 327px;
   height: 184px;
-  width: auto;
   max-width: none;
-  aspect-ratio: 16 / 9;
   object-fit: contain;
   object-position: center bottom;
   transform: translateX(-50%);
