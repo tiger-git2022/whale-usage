@@ -131,10 +131,11 @@ npm start
 
 ### 形象素材
 
-自带两个形象，在菜单里切换：
+自带三个形象，在菜单里切换：
 
 - **探头**：来自 [MeteorNOX/DeepSeek-Balance-Whale-Widget](https://github.com/MeteorNOX/DeepSeek-Balance-Whale-Widget)。按原仓库 `PROVENANCE.md` 的说明，图片素材不在 MIT 许可范围内，只是原样提供。
 - **笑脸**：由一张鲸鱼娘二创图抠图、裁剪而来，程序图标也用它。
+- **鲸鱼娘·动态**：移植自 [OrangeOrcaDraws/dsh-pet](https://github.com/OrangeOrcaDraws/dsh-pet) / [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet)（MIT License）的 29 组透明 VP9 WebM 动画，支持随 Antigravity / Claude 工作状态（思考、写代码、读资料、搜索、跑命令、报错、完成、等待、拖拽悬空、高额度预警、摸头与 5 分钟打盹）实时切换动作。
 
 如果你是权利人并希望移除，请开 issue。菜单里「用自己的图片…」可以换成任意图片（建议正方形、透明背景的 PNG，右侧和下方裁掉的「探头」构图效果最好）。
 
@@ -186,7 +187,7 @@ Both need plugin 0.2.0 or later; if you installed the plugin before, update `wha
 
 ### Artwork
 
-Two characters come with the app, switched in the menu: 探头 from [MeteorNOX/DeepSeek-Balance-Whale-Widget](https://github.com/MeteorNOX/DeepSeek-Balance-Whale-Widget) (per its `PROVENANCE.md`, provided as-is and not covered by its MIT license), and 笑脸, cut out of a fan illustration. Rights holders can open an issue to have one removed.
+Three characters come with the app, switched in the menu: 探头 from [MeteorNOX/DeepSeek-Balance-Whale-Widget](https://github.com/MeteorNOX/DeepSeek-Balance-Whale-Widget) (per its `PROVENANCE.md`, provided as-is and not covered by its MIT license), 笑脸 (cut out of a fan illustration), and **鲸鱼娘·动态** (29 transparent VP9 WebM animations ported from [OrangeOrcaDraws/dsh-pet](https://github.com/OrangeOrcaDraws/dsh-pet) / [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet) under the MIT License, reacting to thinking, coding, reading, searching, errors, dragging, headpats, high quota, and naps).
 
 ## License
 

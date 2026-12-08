@@ -1,0 +1,114 @@
+'use strict'
+
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+
+const {
+  ANIMATION_IDS,
+  SLEEP_AFTER_MS,
+  WORK_ROTATE_MS,
+  classifyToolAction,
+  resolveUnpackedAssetPath,
+  loadAnimatedSkinManifest,
+  resolvePetMotion,
+} = require('../src/pet-motion')
+const { handleEvent } = require('../antigravity-plugin/scripts/hook')
+
+test('deepseek-live animated skin bundles all 29 WebM animations and fallback PNG', () => {
+  const skinDir = path.join(__dirname, '..', 'skins', 'deepseek-live')
+  const manifest = loadAnimatedSkinManifest(skinDir)
+  assert.ok(manifest.fallbackUrl && manifest.fallbackUrl.endsWith('/character.png'))
+  for (const id of ANIMATION_IDS) {
+    assert.ok(manifest.videos[id], `missing bundled animation: ${id}.webm`)
+    assert.match(manifest.videos[id], new RegExp(`/${id}\\.webm$`))
+  }
+  assert.equal(Object.keys(manifest.videos).length, 29)
+})
+
+test('resolveUnpackedAssetPath rewrites app.asar paths when unpacked file exists', () => {
+  const asarPath = 'C:\\app\\resources\\app.asar\\skins\\deepseek-live\\videos\\idle.webm'
+  const expected = 'C:\\app\\resources\\app.asar.unpacked\\skins\\deepseek-live\\videos\\idle.webm'
+  assert.equal(resolveUnpackedAssetPath(asarPath, p => p === expected), expected)
+  assert.equal(resolveUnpackedAssetPath(asarPath, () => false), asarPath)
+  const devPath = 'C:\\repo\\skins\\deepseek-live\\videos\\idle.webm'
+  assert.equal(resolveUnpackedAssetPath(devPath, () => true), devPath)
+})
+
+test('classifyToolAction maps tool names to semantic pet work states', () => {
+  assert.equal(classifyToolAction('edit_file'), 'coding')
+  assert.equal(classifyToolAction('write_file'), 'coding')
+  assert.equal(classifyToolAction('read_file'), 'reading')
+  assert.equal(classifyToolAction('list_dir'), 'reading')
+  assert.equal(classifyToolAction('search_web'), 'searching')
+  assert.equal(classifyToolAction('grep_search'), 'searching')
+  assert.equal(classifyToolAction('run_command'), 'wrench')
+  assert.equal(classifyToolAction('ask_question'), 'edge_peek')
+  assert.equal(classifyToolAction('invoke_subagent'), 'thinking')
+  assert.equal(classifyToolAction(''), 'thinking')
+})
+
+test('resolvePetMotion follows priority: drag > error > oneShot > work > wait > sleep > quota > ambient > idle', () => {
+  const now = 1_000_000
+  const base = { now, lastInteractAt: now - 10_000 }
+
+  assert.equal(resolvePetMotion({ ...base, dragging: true, activity: { errorUntil: now + 5000 } }).id, 'dangling')
+  assert.equal(
+    resolvePetMotion({ ...base, activity: { errorUntil: now + 5000, state: 'coding', until: now + 5000 } }).id,
+    'error',
+  )
+  assert.equal(
+    resolvePetMotion({ ...base, oneShot: { id: 'petting', token: 1, until: now + 5000 }, hasWait: true }).id,
+    'petting',
+  )
+  assert.equal(
+    resolvePetMotion({ ...base, activity: { state: 'coding', startedAt: now, until: now + 90_000 } }).id,
+    'coding',
+  )
+  assert.equal(
+    resolvePetMotion({
+      ...base,
+      now: now + WORK_ROTATE_MS + 100,
+      activity: { state: 'coding', startedAt: now, until: now + 90_000 },
+    }).id,
+    'holo_desk',
+  )
+  assert.equal(resolvePetMotion({ ...base, runningTaskCount: 1 }).id, 'thinking')
+  assert.equal(resolvePetMotion({ ...base, hasWait: true }).id, 'edge_peek')
+  assert.equal(
+    resolvePetMotion({ now, lastInteractAt: now - SLEEP_AFTER_MS - 1, highQuota: true }).id,
+    'sleeping',
+  )
+  assert.equal(resolvePetMotion({ ...base, highQuota: true }).id, 'low_quota')
+  assert.equal(resolvePetMotion({ ...base, ambient: { id: 'music', token: 2, until: now + 4000 } }).id, 'music')
+  assert.equal(resolvePetMotion(base).id, 'idle')
+})
+
+test('antigravity hook writes live activity states without creating waits for non-question tools', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-motion-hook-'))
+  const prevEnv = process.env.ANTIGRAVITY_WHALE_DIR
+  process.env.ANTIGRAVITY_WHALE_DIR = tmp
+  try {
+    handleEvent({ hookEventName: 'PreToolUse', conversationId: 'c1', toolCall: { name: 'edit_file' } }, 2000)
+    let st = JSON.parse(fs.readFileSync(path.join(tmp, 'state.json'), 'utf8'))
+    assert.equal(st.activity.state, 'coding')
+    assert.equal(st.activity.tool, 'edit_file')
+    assert.ok(!fs.existsSync(path.join(tmp, 'sessions', 'c1.json')))
+
+    handleEvent({ hookEventName: 'PostToolUse', conversationId: 'c1', toolCall: { name: 'run_command' }, isError: true }, 3000)
+    st = JSON.parse(fs.readFileSync(path.join(tmp, 'state.json'), 'utf8'))
+    assert.equal(st.activity.state, 'sweat')
+    assert.ok(st.activity.errorUntil > 3000)
+
+    handleEvent({ hookEventName: 'PreInvocation', conversationId: 'c1', invocationNum: 1 }, 4000)
+    handleEvent({ hookEventName: 'Stop', conversationId: 'c1', terminationReason: 'NO_TOOL_CALL', executionNum: 1 }, 30_000)
+    st = JSON.parse(fs.readFileSync(path.join(tmp, 'state.json'), 'utf8'))
+    assert.equal(st.activity.state, 'proud')
+  } finally {
+    if (prevEnv === undefined) delete process.env.ANTIGRAVITY_WHALE_DIR
+    else process.env.ANTIGRAVITY_WHALE_DIR = prevEnv
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

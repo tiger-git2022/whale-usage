@@ -16,6 +16,7 @@ const composer = require('./composer')
 const limits = require('./limits')
 const position = require('./position')
 const visibility = require('./visibility')
+const petMotion = require('./pet-motion')
 const { targetState, makeToolWindow } = require('./win32')
 
 // The widget window at 100% size: the character sits at its bottom-right, the bubble above it.
@@ -85,8 +86,10 @@ const sessionsDir = () => path.join(path.dirname(usagePath()), 'sessions')
 const SKINS = [
   { id: 'peek', name: '探头' },
   { id: 'smile', name: '笑脸' },
+  { id: 'deepseek-live', name: '鲸鱼娘·动态', animated: true },
 ]
-const bundledSkin = id => path.join(__dirname, '..', 'skins', id, 'character.png')
+const skinDirOf = id => path.join(__dirname, '..', 'skins', id)
+const bundledSkin = id => path.join(skinDirOf(id), 'character.png')
 
 let settings = { ...DEFAULTS }
 let win = null
@@ -212,6 +215,7 @@ function setShown(show) {
   ensureToolWindow()
   if (show) win.showInactive()
   else win.hide()
+  if (win && !win.isDestroyed()) win.webContents.send('visible', show)
 }
 
 function setManuallyHidden(next, reason = '') {
@@ -253,6 +257,7 @@ function setActiveHost(nextHost) {
   log.info('switched host to', activeHost)
   rebuildTray()
   sendUsage()
+  sendMotion(true)
 }
 
 function tick() {
@@ -516,7 +521,36 @@ async function confirmLogout() {
 
 function sendConfig() {
   if (!win || win.isDestroyed()) return
-  win.webContents.send('config', { skinUrl: pathToFileURL(skinPath()).href, sound: settings.sound })
+  const skinDef = SKINS.find(s => s.id === settings.skin)
+  const animated = Boolean(skinDef?.animated)
+  const videos = animated ? petMotion.loadAnimatedSkinManifest(skinDirOf(skinDef.id)).videos : null
+  win.webContents.send('config', {
+    skinId: settings.skin,
+    skinUrl: pathToFileURL(skinPath()).href,
+    animated,
+    videos,
+    sound: settings.sound,
+  })
+}
+
+let lastMotionJson = ''
+
+function sendMotion(force = false) {
+  if (!win || win.isDestroyed()) return
+  const hookState = activeHost === 'antigravity' ? antigravity.readState() : null
+  const taskSnapshot = activeHost === 'antigravity' ? antigravity.latestTasks() : null
+  const runningTaskCount = Array.isArray(taskSnapshot?.tasks)
+    ? taskSnapshot.tasks.filter(t => t && t.running && !t.isSubagent).length
+    : 0
+  const payload = {
+    host: activeHost,
+    activity: hookState?.activity || null,
+    runningTaskCount,
+  }
+  const serialized = JSON.stringify(payload)
+  if (!force && serialized === lastMotionJson) return
+  lastMotionJson = serialized
+  win.webContents.send('motion', payload)
 }
 
 // Each character has an icon file with every size Windows asks for (16 to 256 px); the small ones show
@@ -905,9 +939,27 @@ function watchUsage() {
     recordAntigravityHistory()
     if (activeHost === 'antigravity') sendUsage()
   })
-  fs.watchFile(agStateFile, { interval: 1000 }, () => {
-    if (activeHost === 'antigravity') sendUsage()
+  fs.watchFile(agStateFile, { interval: 400 }, () => {
+    if (activeHost === 'antigravity') {
+      sendUsage()
+      sendMotion()
+    }
   })
+  try {
+    let stateSoon = null
+    fs.watch(path.dirname(agStateFile), (_ev, filename) => {
+      if (filename && filename !== path.basename(agStateFile)) return
+      stateSoon ??= setTimeout(() => {
+        stateSoon = null
+        if (activeHost === 'antigravity') {
+          sendUsage()
+          sendMotion()
+        }
+      }, 60)
+    })
+  } catch (err) {
+    log.warn('could not watch antigravity state dir, polling only', err.message)
+  }
 }
 
 // Session states from Claude & Antigravity plugins: open waits keep a bubble up, new ones and finished turns chime.
@@ -924,7 +976,10 @@ function scanSessions() {
   const { active, newWaits, newTurns, completedTurns } = sessions.track(sessionTracker, readAllSessions())
   for (const wait of newWaits) log.info('session waiting', wait.host, wait.session, wait.kind, wait.tool)
   for (const turn of newTurns) log.info('turn finished', turn.host, turn.session, JSON.stringify(turn.deltas))
-  if (completedTurns.some(t => t.host === 'antigravity')) antigravity.refreshNow()
+  if (completedTurns.some(t => t.host === 'antigravity')) {
+    antigravity.refreshNow()
+    sendMotion()
+  }
   win.webContents.send('waits', { active: settings.notifyWait ? active : [], fresh: settings.notifyWait && newWaits.length > 0 })
   if (settings.notifyTurn && newTurns.length > 0) win.webContents.send('turn', newTurns[newTurns.length - 1])
 }
@@ -989,6 +1044,8 @@ function createWindow() {
     win.webContents.setZoomFactor(settings.scale)
     sendConfig()
     sendUsage()
+    sendMotion(true)
+    win.webContents.send('visible', isShown)
     scanSessions()
     if (process.env.WHALE_FORCE_SHOW === '1') setTimeout(() => win.webContents.send('show-bubble'), 800)
   })
@@ -1038,6 +1095,9 @@ ipcMain.on('drag-end', (_e, commit = true) => {
   dragging = null
   lastBounds = null
 })
+
+// Allow muted transparent WebM pet animations to autoplay without requiring a click first.
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 
 // For trying a build next to the running one: its own settings, log and single-instance lock
 if (process.env.WHALE_USER_DATA) app.setPath('userData', process.env.WHALE_USER_DATA)
@@ -1108,7 +1168,10 @@ if (finishing) {
     antigravity.start(
       () => {
         recordAntigravityHistory()
-        if (activeHost === 'antigravity') sendUsage()
+        if (activeHost === 'antigravity') {
+          sendUsage()
+          sendMotion()
+        }
       },
       {
         cmd: settings.antigravityQuotaCommand,

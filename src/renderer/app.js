@@ -1,5 +1,7 @@
 const pet = document.getElementById('pet')
 const avatar = document.getElementById('avatar')
+const videoLayer = document.getElementById('video-layer')
+const videoSlots = [document.getElementById('video-a'), document.getElementById('video-b')]
 const bubble = document.getElementById('bubble')
 const bubbleTitle = document.getElementById('bubble-title')
 const modelBar = document.getElementById('model-bar')
@@ -30,6 +32,287 @@ let hideTimer = null
 let shownPercent = {} // what each row currently displays, for the rolling animation
 let lastAlertLevel = {}
 let initializedHosts = new Set()
+
+// ---------- animated WebM skin controller ----------
+
+const ONE_SHOT_ACTIONS = new Set([
+  'wave',
+  'spin',
+  'eat_tokens',
+  'pout_turn',
+  'petting',
+  'done',
+  'proud',
+  'reset_hype',
+  'coffee',
+  'magic',
+])
+const WORK_ACTION_SET = new Set([
+  'thinking',
+  'brainstorm',
+  'coding',
+  'holo_desk',
+  'reading',
+  'notes',
+  'searching',
+  'holo_panels',
+  'running',
+  'wrench',
+  'sweat',
+])
+const WORK_ROTATIONS = {
+  thinking: ['thinking', 'brainstorm', 'notes'],
+  coding: ['coding', 'holo_desk'],
+  reading: ['reading', 'notes'],
+  searching: ['searching', 'holo_panels'],
+  wrench: ['wrench', 'running'],
+  running: ['running', 'wrench'],
+}
+const AMBIENT_POOL = ['coffee', 'music', 'waiting', 'magic', 'spin', 'notes', 'reading', 'edge_peek']
+const SLEEP_AFTER_MS = 5 * 60 * 1000
+const ONE_SHOT_MAX_MS = 12_000
+const AMBIENT_HOLD_MS = 7500
+
+let animatedSkin = false
+let skinVideos = null
+let windowVisible = true
+let activeVideoIndex = 0
+let currentClipKey = ''
+let playingActionId = null
+let playingToken = 0
+let motionState = { host: 'claude', activity: null, runningTaskCount: 0 }
+let hasActiveWait = false
+let lastInteractAt = Date.now()
+let oneShot = null // { id, token, until }
+let ambientClip = null // { id, token, until }
+let nextAmbientAt = Date.now() + 24_000
+let lastAmbientIndex = -1
+let pokeTimestamps = []
+let lastHookEventId = null
+let quotaHighByHost = {}
+
+function nextToken() {
+  playingToken += 1
+  return playingToken
+}
+
+function scheduleNextAmbient(now = Date.now()) {
+  nextAmbientAt = now + 22_000 + Math.floor(Math.random() * 16_000)
+}
+
+function touchActivity(now = Date.now()) {
+  lastInteractAt = now
+  scheduleNextAmbient(now)
+}
+
+function triggerOneShot(id, { maxMs = ONE_SHOT_MAX_MS } = {}) {
+  if (!animatedSkin || !skinVideos) return
+  const resolved = skinVideos[id] ? id : null
+  if (!resolved) return
+  const now = Date.now()
+  ambientClip = null
+  oneShot = { id: resolved, token: nextToken(), until: now + maxMs }
+  scheduleNextAmbient(now)
+  syncMotion(now)
+}
+
+function isHighQuota(u) {
+  if (!u) return false
+  const list = Array.isArray(u.limits) ? u.limits : []
+  return list.some(l => effectivePercent(l) >= 80)
+}
+
+function trackQuotaTransitions(u) {
+  if (!u) return
+  const host = hostOf(u)
+  const list = Array.isArray(u.limits) ? u.limits : []
+  if (!list.length) return
+  const maxPct = Math.max(...list.map(l => effectivePercent(l)))
+  const prevMax = quotaHighByHost[host]
+  quotaHighByHost[host] = maxPct
+  if (prevMax !== undefined && prevMax >= 50 && maxPct <= 10) {
+    triggerOneShot('reset_hype')
+  }
+}
+
+function desiredMotion(now = Date.now()) {
+  if (press?.moved) return { id: 'dangling', loop: true }
+
+  const act = motionState.activity
+  if (act && Number.isFinite(act.errorUntil) && act.errorUntil > now) {
+    return { id: 'error', loop: true }
+  }
+
+  if (oneShot && oneShot.until > now) {
+    return { id: oneShot.id, loop: false, token: oneShot.token }
+  }
+  oneShot = null
+
+  const hookWorkActive = act && WORK_ACTION_SET.has(act.state) && Number.isFinite(act.until) && act.until > now
+  if (hookWorkActive) {
+    const pool = WORK_ROTATIONS[act.state]
+    const id = pool && pool.length > 1
+      ? pool[Math.floor(Math.max(0, now - (act.startedAt || act.updatedAt || 0)) / 6500) % pool.length]
+      : act.state
+    return { id, loop: true }
+  }
+
+  if (motionState.runningTaskCount > 0) {
+    const pool = WORK_ROTATIONS.thinking
+    return { id: pool[Math.floor(now / 6500) % pool.length], loop: true }
+  }
+
+  if (hasActiveWait) {
+    return { id: 'edge_peek', loop: true }
+  }
+
+  const lastActive = Math.max(lastInteractAt, Number.isFinite(act?.updatedAt) ? act.updatedAt : 0)
+  if (now - lastActive >= SLEEP_AFTER_MS) {
+    return { id: 'sleeping', loop: true }
+  }
+
+  if (isHighQuota(usage)) {
+    return { id: 'low_quota', loop: true }
+  }
+
+  if (ambientClip && ambientClip.until > now) {
+    return { id: ambientClip.id, loop: !ONE_SHOT_ACTIONS.has(ambientClip.id), token: ambientClip.token }
+  }
+  ambientClip = null
+
+  if (windowVisible && now >= nextAmbientAt) {
+    const available = AMBIENT_POOL.filter(id => skinVideos && skinVideos[id])
+    if (available.length > 0) {
+      let idx = Math.floor(Math.random() * available.length)
+      if (available.length > 1 && idx === lastAmbientIndex) idx = (idx + 1) % available.length
+      lastAmbientIndex = idx
+      const id = available[idx]
+      const token = nextToken()
+      ambientClip = { id, token, until: now + (ONE_SHOT_ACTIONS.has(id) ? ONE_SHOT_MAX_MS : AMBIENT_HOLD_MS) }
+      scheduleNextAmbient(now)
+      return { id, loop: !ONE_SHOT_ACTIONS.has(id), token }
+    }
+  }
+
+  return { id: 'idle', loop: true }
+}
+
+function stopVideos() {
+  for (const v of videoSlots) {
+    v.pause()
+    v.classList.remove('active')
+    v.removeAttribute('src')
+    v.load()
+  }
+  currentClipKey = ''
+  playingActionId = null
+}
+
+function showVideoSlot(slotIndex) {
+  activeVideoIndex = slotIndex
+  for (let i = 0; i < videoSlots.length; i++) {
+    const active = i === slotIndex
+    videoSlots[i].classList.toggle('active', active)
+    if (!active) videoSlots[i].pause()
+  }
+  avatar.classList.add('hidden-by-video')
+}
+
+function syncMotion(now = Date.now()) {
+  if (!animatedSkin || !skinVideos) return
+  if (!windowVisible) {
+    for (const v of videoSlots) v.pause()
+    return
+  }
+
+  const target = desiredMotion(now)
+  const resolvedId = skinVideos[target.id] ? target.id : 'idle'
+  const url = skinVideos[resolvedId]
+  if (!url) return
+
+  const key = `${resolvedId}:${target.loop ? 'loop' : target.token}`
+  if (key === currentClipKey) {
+    const cur = videoSlots[activeVideoIndex]
+    if (cur.paused && cur.readyState >= 2) cur.play().catch(() => {})
+    return
+  }
+
+  currentClipKey = key
+  playingActionId = resolvedId
+
+  const nextIndex = 1 - activeVideoIndex
+  const nextVideo = videoSlots[nextIndex]
+  nextVideo.loop = Boolean(target.loop)
+  nextVideo.onended = target.loop
+    ? null
+    : () => {
+        if (currentClipKey !== key) return
+        if (oneShot && oneShot.token === target.token) oneShot = null
+        if (ambientClip && ambientClip.token === target.token) ambientClip = null
+        syncMotion(Date.now())
+      }
+
+  const activate = () => {
+    if (currentClipKey !== key || !animatedSkin || !windowVisible) return
+    nextVideo.play().catch(() => {})
+    showVideoSlot(nextIndex)
+  }
+
+  if (nextVideo.dataset.src === url && nextVideo.readyState >= 2) {
+    nextVideo.currentTime = 0
+    activate()
+  } else {
+    nextVideo.dataset.src = url
+    nextVideo.onloadeddata = () => {
+      nextVideo.onloadeddata = null
+      activate()
+    }
+    nextVideo.src = url
+    nextVideo.load()
+  }
+}
+
+function applyAnimatedConfig(config) {
+  const nextAnimated = Boolean(config.animated && config.videos && config.videos.idle)
+  skinVideos = nextAnimated ? config.videos : null
+  if (nextAnimated === animatedSkin && nextAnimated) {
+    syncMotion()
+    return
+  }
+  animatedSkin = nextAnimated
+  pet.classList.toggle('animated', animatedSkin)
+  videoLayer.classList.toggle('hidden', !animatedSkin)
+  if (animatedSkin) {
+    avatar.classList.remove('hidden-by-video')
+    currentClipKey = ''
+    touchActivity()
+    syncMotion()
+  } else {
+    avatar.classList.remove('hidden-by-video')
+    stopVideos()
+  }
+}
+
+function handlePetClickReaction() {
+  if (!animatedSkin) return
+  const now = Date.now()
+  const wasSleeping = playingActionId === 'sleeping'
+  touchActivity(now)
+  if (wasSleeping) {
+    triggerOneShot('wave')
+    return
+  }
+  pokeTimestamps = pokeTimestamps.filter(ts => now - ts < 6000)
+  pokeTimestamps.push(now)
+  const act = motionState.activity
+  const busy = Boolean((act && WORK_ACTION_SET.has(act.state) && act.until > now) || motionState.runningTaskCount > 0)
+  if ((!busy && pokeTimestamps.length >= 5) || (busy && pokeTimestamps.length >= 3)) {
+    pokeTimestamps = []
+    triggerOneShot('pout_turn')
+    return
+  }
+  triggerOneShot(busy ? 'sweat' : 'petting')
+}
 
 // ---------- numbers ----------
 
@@ -432,6 +715,9 @@ function waitLines(wait, others) {
 
 // Open waits from every session, newest last; `fresh` when one just opened.
 function onWaits({ active, fresh }) {
+  hasActiveWait = active.length > 0
+  if (fresh) touchActivity()
+  syncMotion()
   const wait = active[active.length - 1]
   if (!wait) {
     dismissedWait = null
@@ -457,6 +743,8 @@ function onTurn(payload) {
   if (!deltas) return
   chime('done')
   bounce()
+  const totalDelta = Object.values(deltas).reduce((sum, v) => sum + (Number.isFinite(v) ? v : 0), 0)
+  triggerOneShot(totalDelta >= 3 ? 'eat_tokens' : 'done')
   if (noteKind === 'wait') return // the wait matters more
   const children = [el('span', '', '回复完了，这轮用了')]
   const entries = Object.entries(deltas).filter(([, v]) => v > 0)
@@ -504,6 +792,8 @@ pet.addEventListener('pointermove', e => {
     press.moved = true
     pet.classList.add('dragging')
     window.whale.dragStart()
+    touchActivity()
+    syncMotion()
   }
   if (press.moved) window.whale.dragMove()
 })
@@ -513,10 +803,15 @@ function finishPress({ commit = false, click = false } = {}) {
   const wasMoved = press.moved
   press = null
   pet.classList.remove('pressed', 'dragging')
-  if (wasMoved) window.whale.dragEnd(commit)
+  if (wasMoved) {
+    window.whale.dragEnd(commit)
+    touchActivity()
+    syncMotion()
+  }
   pop(true)
   if (commit || click) bounce()
   if (click && !wasMoved) {
+    handlePetClickReaction()
     if (bubble.classList.contains('hidden') || !pinned) showBubble({ pin: true })
     else hideBubble()
   }
@@ -567,12 +862,33 @@ pet.addEventListener('wheel', e => {
 window.whale.onConfig(config => {
   avatar.src = config.skinUrl
   soundOn = config.sound
+  applyAnimatedConfig(config)
 })
 
 window.whale.onUsage(next => {
   usage = next
   render()
   checkAlerts()
+  trackQuotaTransitions(next)
+  syncMotion()
+})
+
+window.whale.onMotion(next => {
+  motionState = next || { host: 'claude', activity: null, runningTaskCount: 0 }
+  const act = motionState.activity
+  if (act && act.eventId && act.eventId !== lastHookEventId) {
+    lastHookEventId = act.eventId
+    touchActivity()
+    if (act.event === 'SessionStart') triggerOneShot('wave')
+    else if (act.event === 'Stop' && act.state === 'done') triggerOneShot('done')
+    else if (act.event === 'Stop' && act.state === 'proud') triggerOneShot('proud')
+  }
+  syncMotion()
+})
+
+window.whale.onVisible(visible => {
+  windowVisible = Boolean(visible)
+  syncMotion()
 })
 
 window.whale.onShowBubble(() => showBubble({ pin: true }))
@@ -580,3 +896,4 @@ window.whale.onWaits(onWaits)
 window.whale.onTurn(onTurn)
 
 setInterval(render, 30000)
+setInterval(() => syncMotion(), 1000)

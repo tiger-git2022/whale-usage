@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data:; media-src 'self' file:; style-src 'self' 'unsafe-inline'; script-src 'self'">
   <title>Whale Usage</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -22,6 +22,10 @@
 
     <div id="pet" title="点我看额度，按住拖动，右键打开菜单或隐藏">
       <img id="avatar" alt="" draggable="false">
+      <div id="video-layer" class="hidden" aria-hidden="true">
+        <video id="video-a" class="pet-video" muted playsinline preload="auto"></video>
+        <video id="video-b" class="pet-video" muted playsinline preload="auto"></video>
+      </div>
       <div id="badges"></div>
     </div>
   </div>
