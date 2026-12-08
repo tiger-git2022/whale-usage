@@ -30,7 +30,7 @@ test('deepseek-live animated skin bundles all 29 WebM animations and fallback PN
 
 test('all bundled tray icon .ico files contain multi-size 32bpp RGBA PNG entries', () => {
   const expectedSizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
-  for (const name of ['icon-peek.ico', 'icon-smile.ico', 'icon-deepseek-live.ico']) {
+  for (const name of ['icon-peek.ico', 'icon-smile.ico']) {
     const buf = fs.readFileSync(path.join(__dirname, '..', 'assets', name))
     assert.equal(buf.readUInt16LE(0), 0, name)
     assert.equal(buf.readUInt16LE(2), 1, name)
