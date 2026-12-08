@@ -28,6 +28,28 @@ test('deepseek-live animated skin bundles all 29 WebM animations and fallback PN
   assert.equal(Object.keys(manifest.videos).length, 29)
 })
 
+test('all bundled tray icon .ico files contain multi-size 32bpp RGBA PNG entries', () => {
+  const expectedSizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+  for (const name of ['icon-peek.ico', 'icon-smile.ico', 'icon-deepseek-live.ico']) {
+    const buf = fs.readFileSync(path.join(__dirname, '..', 'assets', name))
+    assert.equal(buf.readUInt16LE(0), 0, name)
+    assert.equal(buf.readUInt16LE(2), 1, name)
+    const count = buf.readUInt16LE(4)
+    assert.equal(count, expectedSizes.length, `${name} should contain ${expectedSizes.length} DPI sizes`)
+    const foundSizes = []
+    for (let i = 0; i < count; i++) {
+      const off = 6 + i * 16
+      const w = buf[off] === 0 ? 256 : buf[off]
+      const bpp = buf.readUInt16LE(off + 6)
+      const imgOff = buf.readUInt32LE(off + 12)
+      assert.equal(bpp, 32, `${name} ${w}px must be 32bpp RGBA`)
+      assert.equal(buf.subarray(imgOff, imgOff + 4).toString('hex'), '89504e47', `${name} ${w}px must be PNG-encoded`)
+      foundSizes.push(w)
+    }
+    assert.deepEqual(foundSizes, expectedSizes, name)
+  }
+})
+
 test('resolveUnpackedAssetPath rewrites app.asar paths when unpacked file exists', () => {
   const asarPath = 'C:\\app\\resources\\app.asar\\skins\\deepseek-live\\videos\\idle.webm'
   const expected = 'C:\\app\\resources\\app.asar.unpacked\\skins\\deepseek-live\\videos\\idle.webm'

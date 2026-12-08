@@ -1,3 +1,4 @@
+const stage = document.getElementById('stage')
 const pet = document.getElementById('pet')
 const avatar = document.getElementById('avatar')
 const videoLayer = document.getElementById('video-layer')
@@ -280,6 +281,7 @@ function applyAnimatedConfig(config) {
     return
   }
   animatedSkin = nextAnimated
+  stage.classList.toggle('animated-skin', animatedSkin)
   pet.classList.toggle('animated', animatedSkin)
   videoLayer.classList.toggle('hidden', !animatedSkin)
   if (animatedSkin) {

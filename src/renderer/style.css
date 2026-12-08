@@ -62,10 +62,20 @@ html, body {
 #pet.pressed #avatar { transform: scale(1.1, 0.86); transition: transform 90ms ease-out; }
 #pet.bounce #avatar { animation: q-bounce 520ms cubic-bezier(0.28, 1.6, 0.5, 1); }
 
-/* Animated transparent VP9 WebM skin (640x360 canvas, visible body ~214x270 centered with 30px foot margin). */
+/* Animated transparent VP9 WebM skin (640x360 canvas, visible body ~214x270 centered with 30px foot margin).
+   Height 184px scales the visible body to ~109x138px so its visual size at "中" matches the edge-to-edge
+   static skins without zooming the quota pills underneath. */
 #pet.animated {
   animation: none;
   overflow: visible;
+}
+#pet.animated::before {
+  content: "";
+  position: absolute;
+  left: -2px;
+  right: -2px;
+  top: -32px;
+  bottom: 0;
 }
 #pet.animated #avatar.hidden-by-video {
   opacity: 0;
@@ -82,9 +92,9 @@ html, body {
 #pet.animated.bounce #video-layer { animation: q-bounce 520ms cubic-bezier(0.28, 1.6, 0.5, 1); }
 .pet-video {
   position: absolute;
-  bottom: -10px;
+  bottom: -14px;
   left: 50%;
-  height: 144px;
+  height: 184px;
   width: auto;
   max-width: none;
   aspect-ratio: 16 / 9;
@@ -97,6 +107,13 @@ html, body {
 }
 .pet-video.active {
   opacity: 1;
+}
+#stage.animated-skin #bubble,
+#stage.animated-skin #note {
+  bottom: calc(var(--pet) + 46px);
+}
+#stage.animated-skin #bubble {
+  max-height: 400px;
 }
 
 @keyframes float {
