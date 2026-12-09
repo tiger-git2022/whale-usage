@@ -14,9 +14,13 @@ const log = require('./log')
 const { isNewer } = require('./version')
 
 const REPO = 'tiger-git2022/whale-usage'
+const PROXY_ORIGIN = 'https://gh.19890704.xyz'
+const PROXY_GITHUB_PREFIX = `${PROXY_ORIGIN}/github/`
 const RELEASES_URL = `https://github.com/${REPO}/releases`
 const LATEST_MANIFEST_URL = `${RELEASES_URL}/latest/download/update.json`
+const PROXY_MANIFEST_URL = `${PROXY_GITHUB_PREFIX}${REPO}/releases/latest/download/update.json`
 const LATEST_API_URL = `https://api.github.com/repos/${REPO}/releases/latest`
+const PROXY_API_URL = `${PROXY_ORIGIN}/api/repos/${REPO}/releases/latest`
 
 // electron-builder's portable exe sets these; the installed app does not.
 const portableFile = () => process.env.PORTABLE_EXECUTABLE_FILE || null
@@ -85,18 +89,27 @@ async function getJson(url) {
   return response.json()
 }
 
-async function fetchLatestRelease() {
+async function fetchFromHost(manifestUrl, apiUrl) {
   try {
-    return await getJson(LATEST_MANIFEST_URL)
+    return await getJson(manifestUrl)
   } catch (err) {
     log.warn('update manifest unavailable, asking the API:', err.message)
-    return getJson(LATEST_API_URL)
+    return getJson(apiUrl)
+  }
+}
+
+async function fetchLatestRelease() {
+  try {
+    return { release: await fetchFromHost(PROXY_MANIFEST_URL, PROXY_API_URL), usedProxy: true }
+  } catch (err) {
+    log.warn('update proxy unavailable, falling back to GitHub:', err.message)
+    return { release: await fetchFromHost(LATEST_MANIFEST_URL, LATEST_API_URL), usedProxy: false }
   }
 }
 
 /** The newer release, or null when this build is the latest. */
 async function checkForUpdate() {
-  const release = await fetchLatestRelease()
+  const { release, usedProxy } = await fetchLatestRelease()
   const latest = String(release.tag_name).replace(/^v/, '')
   const current = app.getVersion()
   const newer = isNewer(latest, current)
@@ -106,7 +119,13 @@ async function checkForUpdate() {
     version: latest,
     notes: release.body || '',
     pageUrl: release.html_url || `${RELEASES_URL}/tag/v${latest}`,
-    assets: (release.assets || []).map(a => ({ name: a.name, url: a.browser_download_url })),
+    assets: (release.assets || []).map(a => {
+      const rawUrl = a.browser_download_url
+      const url = usedProxy && typeof rawUrl === 'string' && rawUrl.startsWith('https://github.com/')
+        ? `${PROXY_GITHUB_PREFIX}${rawUrl.slice('https://github.com/'.length)}`
+        : rawUrl
+      return { name: a.name, url }
+    }),
   }
 }
 
@@ -115,6 +134,18 @@ function pickAsset(update) {
 }
 
 async function download(url, target, onProgress) {
+  try {
+    return await downloadOnce(url, target, onProgress)
+  } catch (err) {
+    if (typeof url !== 'string' || !url.startsWith(PROXY_GITHUB_PREFIX)) throw err
+    log.warn('proxy download failed, falling back to GitHub:', err.message)
+    try { fs.rmSync(target, { force: true }) } catch { /* ignore */ }
+    const directUrl = `https://github.com/${url.slice(PROXY_GITHUB_PREFIX.length)}`
+    return downloadOnce(directUrl, target, onProgress)
+  }
+}
+
+async function downloadOnce(url, target, onProgress) {
   const response = await net.fetch(url)
   if (!response.ok || !response.body) throw new Error(`download failed: HTTP ${response.status}`)
   const total = Number(response.headers.get('content-length')) || null
