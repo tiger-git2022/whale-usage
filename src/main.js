@@ -17,7 +17,7 @@ const limits = require('./limits')
 const position = require('./position')
 const visibility = require('./visibility')
 const petMotion = require('./pet-motion')
-const { targetState, makeToolWindow } = require('./win32')
+const { targetState, makeToolWindow, isTopMost, ensureTopMost } = require('./win32')
 
 // The widget window at 100% size: the character sits at its bottom-right, the bubble above it.
 // The page is zoomed by settings.scale, so these all scale together.
@@ -209,12 +209,30 @@ function ensureToolWindow() {
   }
 }
 
+function ensureTopMostWindow(force = false) {
+  if (!win || win.isDestroyed()) return
+  try {
+    const handle = win.getNativeWindowHandle()
+    const wasTopMost = isTopMost(handle)
+    if (!force && wasTopMost) return
+    win.setAlwaysOnTop(true, 'floating')
+    ensureTopMost(handle, { force: true })
+    if (isShown && !wasTopMost) log.info('restored overlay topmost z-order')
+  } catch (err) {
+    log.warn('could not enforce overlay topmost z-order', err.message)
+  }
+}
+
 function setShown(show) {
   if (show === isShown) return
   isShown = show
   ensureToolWindow()
-  if (show) win.showInactive()
-  else win.hide()
+  if (show) {
+    win.showInactive()
+    ensureTopMostWindow(true)
+  } else {
+    win.hide()
+  }
   if (win && !win.isDestroyed()) win.webContents.send('visible', show)
 }
 
@@ -271,7 +289,8 @@ function tick() {
   }
   cachedTarget = state.window
   const seen = state.window ? `${state.window.host}:${state.window.hwnd}` : ''
-  if (seen !== targetSeen) {
+  const targetChanged = seen !== targetSeen
+  if (targetChanged) {
     log.info(seen ? `following ${state.window.host} window ${state.window.hwnd} (pid ${state.window.pid})` : 'no host window')
     targetSeen = seen
     lastUiModel = null
@@ -364,7 +383,9 @@ function tick() {
   lastHostRect = hostRect
   if (!dragging) lastBoxRect = box
 
+  const wasShown = isShown
   setShown(show)
+  if (show && wasShown) ensureTopMostWindow(targetChanged)
 }
 
 // Snaps the character flush to the host's left or right edge when dropped close to it.
@@ -724,6 +745,7 @@ function openMenu(at) {
     update: () => promptUpdate(pendingUpdate),
     bubble: () => {
       if (manuallyHidden) setManuallyHidden(false, 'bubble')
+      if (isShown) ensureTopMostWindow(true)
       win.webContents.send('show-bubble')
     },
     'toggle-hide': () => setManuallyHidden(!manuallyHidden, 'menu'),
@@ -748,6 +770,7 @@ function openMenu(at) {
       saveSettings()
       lastBounds = null
       if (manuallyHidden) setManuallyHidden(false, 'reset')
+      if (isShown) ensureTopMostWindow(true)
     },
     sound: () => {
       setSetting('sound', !settings.sound)
@@ -1039,6 +1062,7 @@ function createWindow() {
   win.setAlwaysOnTop(true, 'floating')
   win.setIgnoreMouseEvents(true, { forward: true })
   ensureToolWindow()
+  ensureTopMostWindow(true)
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'))
   win.webContents.on('did-finish-load', () => {
     win.webContents.setZoomFactor(settings.scale)
@@ -1135,7 +1159,10 @@ if (finishing) {
     tray.setToolTip('Whale Usage：订阅额度')
     tray.on('click', () => {
       if (manuallyHidden) setManuallyHidden(false, 'tray')
-      else win.webContents.send('show-bubble')
+      else {
+        if (isShown) ensureTopMostWindow(true)
+        win.webContents.send('show-bubble')
+      }
     })
     tray.on('right-click', () => openMenu())
     rebuildTray()

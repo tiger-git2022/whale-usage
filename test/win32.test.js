@@ -1,6 +1,15 @@
 const test = require('node:test')
 const assert = require('node:assert')
-const { hostOfExePath, toolWindowExStyle, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW } = require('../src/win32')
+const {
+  hostOfExePath,
+  toolWindowExStyle,
+  isTopMostExStyle,
+  isTopMost,
+  ensureTopMost,
+  WS_EX_TOPMOST,
+  WS_EX_TOOLWINDOW,
+  WS_EX_APPWINDOW,
+} = require('../src/win32')
 
 test('hostOfExePath recognizes Claude and Antigravity desktop executables only', () => {
   assert.strictEqual(hostOfExePath('C:\\Users\\tiger\\AppData\\Local\\AnthropicClaude\\Claude.exe'), 'claude')
@@ -12,7 +21,6 @@ test('hostOfExePath recognizes Claude and Antigravity desktop executables only',
 
 test('toolWindowExStyle sets WS_EX_TOOLWINDOW and clears WS_EX_APPWINDOW while preserving other bits', () => {
   const WS_EX_LAYERED = 0x00080000
-  const WS_EX_TOPMOST = 0x00000008
   const base = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW
   const next = toolWindowExStyle(base)
   assert.strictEqual(Boolean(next & WS_EX_TOOLWINDOW), true)
@@ -20,4 +28,17 @@ test('toolWindowExStyle sets WS_EX_TOOLWINDOW and clears WS_EX_APPWINDOW while p
   assert.strictEqual(Boolean(next & WS_EX_LAYERED), true)
   assert.strictEqual(Boolean(next & WS_EX_TOPMOST), true)
   assert.strictEqual(toolWindowExStyle(next), next)
+})
+
+test('isTopMostExStyle detects WS_EX_TOPMOST accurately', () => {
+  assert.strictEqual(isTopMostExStyle(0x002800a0), false)
+  assert.strictEqual(isTopMostExStyle(0x002800a0 | WS_EX_TOPMOST), true)
+  assert.strictEqual(isTopMostExStyle(0), false)
+})
+
+test('isTopMost and ensureTopMost handle empty or invalid window handles safely', () => {
+  assert.strictEqual(isTopMost(null), false)
+  assert.strictEqual(isTopMost(Buffer.alloc(0)), false)
+  assert.strictEqual(ensureTopMost(null), false)
+  assert.strictEqual(ensureTopMost(Buffer.alloc(8)), false)
 })

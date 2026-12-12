@@ -7,7 +7,7 @@ const { BrowserWindow, ipcMain, nativeTheme, screen, systemPreferences } = requi
 const os = require('os')
 const path = require('path')
 const log = require('./log')
-const { roundCorners, makeToolWindow } = require('./win32')
+const { roundCorners, makeToolWindow, ensureTopMost } = require('./win32')
 
 // The acrylic system backdrop needs Windows 11 22H2 (build 22621)
 const ACRYLIC = Number(os.release().split('.')[2]) >= 22621
@@ -92,6 +92,12 @@ ipcMain.on('menu-size', (e, size) => {
       log.warn('could not style the menu window', err.message)
     }
     win.show()
+    win.setAlwaysOnTop(true, 'pop-up-menu')
+    try {
+      ensureTopMost(win.getNativeWindowHandle(), { force: true })
+    } catch (err) {
+      log.warn('could not enforce menu topmost z-order', err.message)
+    }
     win.focus()
   }
 })

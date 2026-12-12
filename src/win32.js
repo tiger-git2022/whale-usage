@@ -33,8 +33,10 @@ const DwmSetWindowAttributeInt = dwmapi.func('int32 __stdcall DwmSetWindowAttrib
 
 const GW_OWNER = 4
 const GWL_EXSTYLE = -20
+const WS_EX_TOPMOST = 0x00000008
 const WS_EX_TOOLWINDOW = 0x00000080
 const WS_EX_APPWINDOW = 0x00040000
+const HWND_TOPMOST = -1
 const SWP_NOSIZE = 0x0001
 const SWP_NOMOVE = 0x0002
 const SWP_NOZORDER = 0x0004
@@ -176,6 +178,29 @@ function toolWindowExStyle(exStyle) {
   return (exStyle | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
 }
 
+function isTopMostExStyle(exStyle) {
+  return Boolean(exStyle & WS_EX_TOPMOST)
+}
+
+function isTopMost(handleBuffer) {
+  const hwnd = hwndFromHandle(handleBuffer)
+  if (!hwnd) return false
+  return isTopMostExStyle(GetWindowLongW(hwnd, GWL_EXSTYLE))
+}
+
+// Re-asserts Win32 WS_EX_TOPMOST without activating or moving the window.
+// On Windows, Electron's hide()/showInactive() cycle or ex-style updates can drop WS_EX_TOPMOST
+// while Chromium's internal z-order cache still believes alwaysOnTop is active, leaving the pet
+// hidden behind the host app window.
+function ensureTopMost(handleBuffer, { force = false } = {}) {
+  const hwnd = hwndFromHandle(handleBuffer)
+  if (!hwnd) return false
+  const alreadyTopMost = isTopMostExStyle(GetWindowLongW(hwnd, GWL_EXSTYLE))
+  if (!force && alreadyTopMost) return false
+  SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+  return !alreadyTopMost
+}
+
 // Marks an overlay/menu window as a Win32 tool window and disables DWM transitions.
 // Keeps it out of Alt+Tab and prevents Windows or third-party animation hooks (e.g. Windhawk's
 // Windows Animations) from playing open/close/hide animations on it.
@@ -207,6 +232,10 @@ module.exports = {
   roundCorners,
   makeToolWindow,
   toolWindowExStyle,
+  isTopMostExStyle,
+  isTopMost,
+  ensureTopMost,
+  WS_EX_TOPMOST,
   WS_EX_TOOLWINDOW,
   WS_EX_APPWINDOW,
 }
