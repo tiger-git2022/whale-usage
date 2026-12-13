@@ -22,6 +22,75 @@ const PROXY_MANIFEST_URL = `${PROXY_GITHUB_PREFIX}${REPO}/releases/latest/downlo
 const LATEST_API_URL = `https://api.github.com/repos/${REPO}/releases/latest`
 const PROXY_API_URL = `${PROXY_ORIGIN}/api/repos/${REPO}/releases/latest`
 
+const SLOW_PROXY_WARMUP_MS = 8000
+const SLOW_PROXY_WINDOW_MS = 5000
+const SLOW_PROXY_MIN_BYTES_PER_SEC = 200 * 1024
+const SLOW_PROXY_CHECK_INTERVAL_MS = 1000
+const DIRECT_TIMEOUT_MS = 10000
+
+class ProxySlowError extends Error {
+  constructor(speedBytesPerSec) {
+    super(`proxy download too slow (${Math.round(speedBytesPerSec / 1024)} KB/s)`)
+    this.name = 'ProxySlowError'
+    this.code = 'PROXY_SLOW'
+    this.speedBytesPerSec = speedBytesPerSec
+  }
+}
+
+function createSpeedMonitor({
+  warmupMs = SLOW_PROXY_WARMUP_MS,
+  windowMs = SLOW_PROXY_WINDOW_MS,
+  minBytesPerSec = SLOW_PROXY_MIN_BYTES_PER_SEC,
+  now = Date.now,
+} = {}) {
+  const startedAt = now()
+  const samples = []
+  let windowBytes = 0
+
+  function prune(t) {
+    while (samples.length > 0 && t - samples[0].time > windowMs) {
+      windowBytes -= samples.shift().bytes
+    }
+  }
+
+  return {
+    record(bytes, t = now()) {
+      if (bytes > 0) {
+        samples.push({ time: t, bytes })
+        windowBytes += bytes
+      }
+      prune(t)
+    },
+    speed(t = now()) {
+      prune(t)
+      return windowBytes / (windowMs / 1000)
+    },
+    isSlow(t = now()) {
+      prune(t)
+      if (t - startedAt < warmupMs) return false
+      return (windowBytes / (windowMs / 1000)) < minBytesPerSec
+    },
+  }
+}
+
+function makeAbortError(reason) {
+  if (reason instanceof Error) return reason
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'download aborted')
+  err.name = 'AbortError'
+  return err
+}
+
+function parseContentRange(header) {
+  if (typeof header !== 'string') return null
+  const match = header.trim().match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i)
+  if (!match) return null
+  return {
+    start: Number(match[1]),
+    end: Number(match[2]),
+    total: match[3] === '*' ? null : Number(match[3]),
+  }
+}
+
 // electron-builder's portable exe sets these; the installed app does not.
 const portableFile = () => process.env.PORTABLE_EXECUTABLE_FILE || null
 
@@ -133,37 +202,266 @@ function pickAsset(update) {
   return update.assets.find(a => a.name.endsWith('-portable.exe')) ?? null
 }
 
-async function download(url, target, onProgress) {
+async function download(url, target, onProgress, options = {}) {
+  const isUserAbort = () => Boolean(options.signal?.aborted)
+  try { fs.rmSync(target, { force: true }) } catch { /* ignore */ }
+
+  if (typeof url !== 'string' || !url.startsWith(PROXY_GITHUB_PREFIX)) {
+    return downloadOnce(url, target, onProgress, {
+      ...options,
+      monitorSlow: false,
+      resume: false,
+    })
+  }
+
+  const directUrl = `https://github.com/${url.slice(PROXY_GITHUB_PREFIX.length)}`
   try {
-    return await downloadOnce(url, target, onProgress)
+    return await downloadOnce(url, target, onProgress, {
+      ...options,
+      monitorSlow: true,
+      resume: false,
+    })
   } catch (err) {
-    if (typeof url !== 'string' || !url.startsWith(PROXY_GITHUB_PREFIX)) throw err
+    if (isUserAbort()) {
+      try { fs.rmSync(target, { force: true }) } catch { /* ignore */ }
+      throw err
+    }
+
+    if (err instanceof ProxySlowError) {
+      log.warn(`proxy download slow (${Math.round(err.speedBytesPerSec / 1024)} KB/s), falling back to GitHub`)
+      try {
+        return await downloadOnce(directUrl, target, onProgress, {
+          ...options,
+          monitorSlow: false,
+          stallTimeoutMs: options.directTimeoutMs ?? DIRECT_TIMEOUT_MS,
+          resume: true,
+        })
+      } catch (directErr) {
+        if (isUserAbort()) {
+          try { fs.rmSync(target, { force: true }) } catch { /* ignore */ }
+          throw directErr
+        }
+        log.warn('GitHub direct fallback failed, resuming via proxy without speed floor:', directErr.message)
+        if (directErr.status === 416) {
+          try { fs.rmSync(target, { force: true }) } catch { /* ignore */ }
+        }
+        try {
+          return await downloadOnce(url, target, onProgress, {
+            ...options,
+            monitorSlow: false,
+            stallTimeoutMs: null,
+            resume: true,
+          })
+        } catch (resumeErr) {
+          if (resumeErr.status === 416 && !isUserAbort()) {
+            try { fs.rmSync(target, { force: true }) } catch { /* ignore */ }
+            return downloadOnce(url, target, onProgress, {
+              ...options,
+              monitorSlow: false,
+              stallTimeoutMs: null,
+              resume: false,
+            })
+          }
+          throw resumeErr
+        }
+      }
+    }
+
     log.warn('proxy download failed, falling back to GitHub:', err.message)
     try { fs.rmSync(target, { force: true }) } catch { /* ignore */ }
-    const directUrl = `https://github.com/${url.slice(PROXY_GITHUB_PREFIX.length)}`
-    return downloadOnce(directUrl, target, onProgress)
+    return downloadOnce(directUrl, target, onProgress, {
+      ...options,
+      monitorSlow: false,
+      resume: false,
+    })
   }
 }
 
-async function downloadOnce(url, target, onProgress) {
-  const response = await net.fetch(url)
-  if (!response.ok || !response.body) throw new Error(`download failed: HTTP ${response.status}`)
-  const total = Number(response.headers.get('content-length')) || null
-  const out = fs.createWriteStream(target)
-  let done = 0
-  const reader = response.body.getReader()
+async function downloadOnce(url, target, onProgress, options = {}) {
+  const {
+    fetchFn = (...args) => net.fetch(...args),
+    signal = null,
+    monitorSlow = false,
+    stallTimeoutMs = null,
+    resume = false,
+    warmupMs = SLOW_PROXY_WARMUP_MS,
+    windowMs = SLOW_PROXY_WINDOW_MS,
+    minBytesPerSec = SLOW_PROXY_MIN_BYTES_PER_SEC,
+    checkIntervalMs = SLOW_PROXY_CHECK_INTERVAL_MS,
+    now = Date.now,
+  } = options
+
+  if (signal?.aborted) throw makeAbortError(signal.reason)
+
+  let savedBytes = 0
+  if (resume) {
+    try {
+      savedBytes = fs.statSync(target).size
+    } catch {
+      savedBytes = 0
+    }
+  }
+
+  const controller = new AbortController()
+  let abortReason = null
+  const onExternalAbort = () => {
+    controller.abort(makeAbortError(signal.reason))
+  }
+  if (signal) signal.addEventListener('abort', onExternalAbort, { once: true })
+
+  let slowInterval = null
+  let stallTimer = null
+  let reader = null
+  let out = null
+  let outError = null
+
+  const clearTimers = () => {
+    if (slowInterval) {
+      clearInterval(slowInterval)
+      slowInterval = null
+    }
+    if (stallTimer) {
+      clearTimeout(stallTimer)
+      stallTimer = null
+    }
+  }
+
+  const triggerInternalAbort = err => {
+    if (abortReason || signal?.aborted) return
+    abortReason = err
+    controller.abort(err)
+    if (reader) {
+      reader.cancel(err).catch(() => {})
+    }
+  }
+
+  const resetStallTimer = () => {
+    if (!stallTimeoutMs || stallTimeoutMs <= 0) return
+    if (stallTimer) clearTimeout(stallTimer)
+    stallTimer = setTimeout(() => {
+      triggerInternalAbort(new Error(`download timed out after ${stallTimeoutMs}ms`))
+    }, stallTimeoutMs)
+  }
+
+  const monitor = monitorSlow
+    ? createSpeedMonitor({ warmupMs, windowMs, minBytesPerSec, now })
+    : null
+
+  if (monitor) {
+    slowInterval = setInterval(() => {
+      if (monitor.isSlow()) {
+        triggerInternalAbort(new ProxySlowError(monitor.speed()))
+      }
+    }, checkIntervalMs)
+  }
+
   try {
+    const headers = {}
+    if (savedBytes > 0) headers.Range = `bytes=${savedBytes}-`
+
+    resetStallTimer()
+    const response = await fetchFn(url, { headers, signal: controller.signal })
+    resetStallTimer()
+
+    if (!response.ok || !response.body) {
+      const err = new Error(`download failed: HTTP ${response.status}`)
+      err.status = response.status
+      throw err
+    }
+
+    const contentLengthHeader = response.headers?.get?.('content-length')
+    const contentLength = contentLengthHeader !== null && contentLengthHeader !== undefined && contentLengthHeader !== ''
+      ? Number(contentLengthHeader)
+      : null
+    const validContentLength = Number.isFinite(contentLength) && contentLength >= 0 ? contentLength : null
+
+    let append = false
+    let done = 0
+    let total = null
+
+    if (savedBytes > 0 && response.status === 206) {
+      const rangeHeader = response.headers?.get?.('content-range')
+      const range = parseContentRange(rangeHeader)
+      if (rangeHeader && (!range || range.start !== savedBytes)) {
+        throw new Error(`unexpected Content-Range: ${rangeHeader}`)
+      }
+      append = true
+      done = savedBytes
+      if (range && range.total !== null) total = range.total
+      else if (validContentLength !== null) total = savedBytes + validContentLength
+    } else {
+      append = false
+      done = 0
+      total = validContentLength
+    }
+
+    const ensureOut = () => {
+      if (out) return out
+      out = fs.createWriteStream(target, { flags: append ? 'a' : 'w' })
+      out.on('error', err => { outError = err })
+      return out
+    }
+
+    reader = response.body.getReader()
     for (;;) {
       const { done: finished, value } = await reader.read()
+      if (outError) throw outError
+      if (signal?.aborted) throw makeAbortError(signal.reason)
+      if (abortReason) throw abortReason
       if (finished) break
-      done += value.length
-      if (!out.write(Buffer.from(value))) await new Promise(resolve => out.once('drain', resolve))
-      onProgress(done, total)
+
+      resetStallTimer()
+      const chunk = Buffer.from(value)
+      const stream = ensureOut()
+      done += chunk.length
+      if (!stream.write(chunk)) {
+        await new Promise((resolve, reject) => {
+          const onDrain = () => {
+            stream.off('error', onErr)
+            resolve()
+          }
+          const onErr = err => {
+            stream.off('drain', onDrain)
+            reject(err)
+          }
+          stream.once('drain', onDrain)
+          stream.once('error', onErr)
+        })
+      }
+      if (onProgress) onProgress(done, total)
+
+      if (monitor) {
+        monitor.record(chunk.length)
+        if (monitor.isSlow()) {
+          const slowErr = new ProxySlowError(monitor.speed())
+          triggerInternalAbort(slowErr)
+          throw slowErr
+        }
+      }
     }
+
+    if (!out && !append) ensureOut()
+    if (outError) throw outError
+    if (total && done !== total) throw new Error(`download incomplete: ${done} of ${total} bytes`)
+  } catch (err) {
+    if (signal?.aborted) throw makeAbortError(signal.reason)
+    if (abortReason) throw abortReason
+    throw err
   } finally {
-    await new Promise(resolve => out.end(resolve))
+    clearTimers()
+    if (signal) signal.removeEventListener('abort', onExternalAbort)
+    if (reader) {
+      try { reader.releaseLock() } catch { /* ignore */ }
+    }
+    if (out) {
+      await new Promise(resolve => {
+        if (out.closed || out.destroyed) return resolve()
+        out.once('close', resolve)
+        out.once('error', resolve)
+        out.end()
+      })
+    }
   }
-  if (total && done !== total) throw new Error(`download incomplete: ${done} of ${total} bytes`)
 }
 
 // The portable exe stays locked while this copy runs (its launcher keeps it open), so a small script
@@ -181,7 +479,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
  * windowed program like this one, needs no script, and Chinese or other characters in paths are fine.
  * Only the portable exe updates itself (a source checkout has no exe to replace).
  */
-async function installUpdate(update, onProgress, portableOverride = null) {
+async function installUpdate(update, onProgress, portableOverride = null, options = {}) {
   const portable = portableOverride || portableFile()
   if (!portable) throw new Error('只有打包好的 exe 能自动更新，源码运行请用 git pull')
   const asset = pickAsset(update)
@@ -189,7 +487,7 @@ async function installUpdate(update, onProgress, portableOverride = null) {
   log.info('downloading', asset.name)
 
   const fresh = `${portable}.new`
-  await download(asset.url, fresh, onProgress)
+  await download(asset.url, fresh, onProgress, options)
   log.info('starting the new version to replace', portable)
   app.releaseSingleInstanceLock()
   spawn(fresh, [FINISH_FLAG, portable], { detached: true, stdio: 'ignore' }).unref()
@@ -247,6 +545,9 @@ async function cleanUpAfterUpdate(portableOverride = null) {
 module.exports = {
   checkForUpdate,
   installUpdate,
+  download,
+  createSpeedMonitor,
+  ProxySlowError,
   finishTarget,
   finishUpdate,
   cleanUpAfterUpdate,
