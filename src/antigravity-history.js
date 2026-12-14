@@ -17,9 +17,13 @@ const path = require('path')
 const UNATTRIBUTED_DEVICE_ID = '__unattributed__'
 const UNATTRIBUTED_CID = '__unattributed__'
 const SAME_RESET_TOLERANCE_MS = 90 * 1000
+const EXPIRED_RESET_TOLERANCE_MS = 2 * 60 * 1000
+const STALE_CROSS_DEVICE_MS = 6 * 60 * 1000
 const BASELINE_STALE_MS = 2 * 60 * 1000
 const MATCH_LOOKBACK_MS = 15 * 1000
-const MATCH_LOOKAHEAD_MS = 10 * 1000
+const MATCH_LOOKAHEAD_MS = 15 * 1000
+const CACHE_LAG_FALLBACK_MS = 3 * 60 * 1000
+const FALLBACK_LOOKAHEAD_MS = 75 * 1000
 const DEVICE_META_REFRESH_MS = 10 * 60 * 1000
 const PRE_RANGE_LOOKBACK_MS = 48 * 60 * 60 * 1000
 
@@ -217,7 +221,7 @@ function migrateDeviceHistory(fromRootDir, toRootDir, deviceId) {
   return { copiedFiles }
 }
 
-function compactQuotaGroups(usage) {
+function compactQuotaGroups(usage, now = null) {
   if (!usage || !Array.isArray(usage.groups) || usage.groups.length === 0) return null
   const out = {}
   for (const g of usage.groups) {
@@ -225,10 +229,17 @@ function compactQuotaGroups(usage) {
     const limits = {}
     for (const l of g.limits) {
       if (!l || typeof l.percentUsed !== 'number' || !Number.isFinite(l.percentUsed)) continue
+      const resetsAt = l.resetsAt ? String(l.resetsAt) : null
+      // Drop stale cached limits whose reset window already expired (e.g. laptop waking from sleep
+      // before language_server refreshes quota from the server).
+      if (resetsAt && typeof now === 'number' && Number.isFinite(now)) {
+        const rMs = Date.parse(resetsAt)
+        if (!Number.isNaN(rMs) && rMs < now - EXPIRED_RESET_TOLERANCE_MS) continue
+      }
       const kind = l.kind || 'five_hour'
       limits[kind] = {
         p: round1(Math.max(0, Math.min(100, l.percentUsed))),
-        ...(l.resetsAt ? { r: String(l.resetsAt) } : {}),
+        ...(resetsAt ? { r: resetsAt } : {}),
       }
     }
     if (Object.keys(limits).length > 0) {
@@ -394,7 +405,7 @@ function createHistoryRecorder({ getDir, getDevice, log } = {}) {
   }
 
   function recordQuota(usage, { source = 'native', now = Date.now() } = {}) {
-    const groups = compactQuotaGroups(usage)
+    const groups = compactQuotaGroups(usage, now)
     if (!groups) return false
     const { rootDir, deviceId, deviceName } = resolveContext()
     seedIfNeeded(rootDir, deviceId)
@@ -511,7 +522,10 @@ function sameResetWindow(r1, r2, p1, p2) {
   if (!Number.isNaN(t1) && !Number.isNaN(t2)) {
     return Math.abs(t1 - t2) <= SAME_RESET_TOLERANCE_MS
   }
-  return p2 >= p1
+  if (p2 >= p1) return true
+  if (p2 === 0) return false
+  // Without both reset timestamps, avoid treating minor dips/jitter as a full window reset.
+  return !(p1 - p2 >= 15 && p2 < p1 * 0.5)
 }
 
 function groupInfoFor(id, labelOverride) {
@@ -618,8 +632,11 @@ function loadAllDevicesData(rootDir, startMs, endMs) {
 }
 
 // Computes deduplicated account-wide quota delta intervals across all synced devices.
+// Filters stale expired / backward-reset cache snapshots (e.g. a sleeping computer waking up with
+// an old language_server cache) and removes temporary server-side overshoots via a backward running
+// minimum within each reset window so subsequent real usage is never swallowed.
 function computeQuotaIntervals(quotaEvents) {
-  const streams = new Map() // `${groupId}:${kind}` -> { prev, intervals }
+  const rawPoints = new Map() // `${groupId}:${kind}` -> [{ t, p, r, rMs, d }]
   const groupLabels = new Map()
   const knownQuotaGroups = new Set()
 
@@ -631,55 +648,122 @@ function computeQuotaIntervals(quotaEvents) {
       const limits = gData.limits || {}
       for (const [kind, lim] of Object.entries(limits)) {
         if (!lim || typeof lim.p !== 'number' || !Number.isFinite(lim.p)) continue
+        const r = lim.r || null
+        const rMs = r ? Date.parse(r) : NaN
+        // Skip readings whose reset window already expired before the sample was captured.
+        if (!Number.isNaN(rMs) && rMs < ev.t - EXPIRED_RESET_TOLERANCE_MS) continue
+
         const key = `${groupId}:${kind}`
-        let st = streams.get(key)
-        if (!st) {
-          st = { prev: { t: ev.t, p: lim.p, r: lim.r || null, d: ev.d }, intervals: [] }
-          streams.set(key, st)
-          continue
+        let pts = rawPoints.get(key)
+        if (!pts) {
+          pts = []
+          rawPoints.set(key, pts)
         }
-        const curr = { t: ev.t, p: lim.p, r: lim.r || null, d: ev.d }
-        if (sameResetWindow(st.prev.r, curr.r, st.prev.p, curr.p)) {
-          if (curr.p > st.prev.p) {
-            const delta = round2(curr.p - st.prev.p)
-            if (delta > 0) {
-              st.intervals.push({
-                fromT: st.prev.t,
-                toT: curr.t,
-                groupId,
-                kind,
-                delta,
-                afterP: curr.p,
-                resetsAt: curr.r,
-                observedBy: curr.d,
-                isReset: false,
-              })
-            }
-            st.prev = curr
-          } else if (!st.prev.r && curr.r) {
-            st.prev = { ...st.prev, r: curr.r }
+        const last = pts[pts.length - 1]
+        if (last) {
+          // A quota reset timestamp never legitimately moves backwards; ignore stale older-window caches.
+          if (!Number.isNaN(last.rMs) && !Number.isNaN(rMs) && rMs < last.rMs - SAME_RESET_TOLERANCE_MS) {
+            continue
           }
-        } else {
-          // Window reset occurred between st.prev and curr
-          if (curr.p > 0) {
-            const prevResetMs = st.prev.r ? Date.parse(st.prev.r) : NaN
-            const fromT = !Number.isNaN(prevResetMs) && prevResetMs <= curr.t ? Math.max(st.prev.t, prevResetMs) : st.prev.t
-            st.intervals.push({
-              fromT,
-              toT: curr.t,
+          // Ignore short cross-device stale-cache lower readings within the same window (each client
+          // caches RetrieveUserQuotaSummary for ~5 minutes).
+          const bothSameWindow =
+            (!Number.isNaN(last.rMs) && !Number.isNaN(rMs) && Math.abs(last.rMs - rMs) <= SAME_RESET_TOLERANCE_MS) ||
+            (Number.isNaN(last.rMs) && Number.isNaN(rMs))
+          if (bothSameWindow && last.d !== ev.d && ev.t - last.t < STALE_CROSS_DEVICE_MS && lim.p < last.p) {
+            continue
+          }
+        }
+        pts.push({ t: ev.t, p: lim.p, r, rMs, d: ev.d })
+      }
+    }
+  }
+
+  const streams = new Map() // `${groupId}:${kind}` -> { prev, intervals }
+  for (const [key, pts] of rawPoints.entries()) {
+    const sep = key.lastIndexOf(':')
+    const groupId = key.slice(0, sep)
+    const kind = key.slice(sep + 1)
+
+    // Partition cleaned points into monotonically advancing reset windows.
+    const windows = []
+    for (const pt of pts) {
+      const cur = windows[windows.length - 1]
+      if (!cur) {
+        windows.push({ r: pt.r, rMs: pt.rMs, pts: [pt] })
+        continue
+      }
+      const prevPt = cur.pts[cur.pts.length - 1]
+      if (sameResetWindow(cur.r, pt.r, prevPt.p, pt.p)) {
+        cur.pts.push(pt)
+        if (Number.isNaN(cur.rMs) && !Number.isNaN(pt.rMs)) {
+          cur.r = pt.r
+          cur.rMs = pt.rMs
+        }
+      } else {
+        windows.push({ r: pt.r, rMs: pt.rMs, pts: [pt] })
+      }
+    }
+
+    const intervals = []
+    for (let wi = 0; wi < windows.length; wi++) {
+      const win = windows[wi]
+      const wPts = win.pts
+      // Backward running minimum turns temporary server-side overshoots (which later settle down)
+      // into a clean monotonic cumulative curve whose sum exactly equals net settled usage.
+      const settled = new Array(wPts.length)
+      settled[wPts.length - 1] = wPts[wPts.length - 1].p
+      for (let i = wPts.length - 2; i >= 0; i--) {
+        settled[i] = Math.min(wPts[i].p, settled[i + 1])
+      }
+
+      if (wi > 0 && settled[0] > 0) {
+        const prevWin = windows[wi - 1]
+        const prevLast = prevWin.pts[prevWin.pts.length - 1]
+        const fromT =
+          !Number.isNaN(prevWin.rMs) && prevWin.rMs <= wPts[0].t ? Math.max(prevLast.t, prevWin.rMs) : prevLast.t
+        intervals.push({
+          fromT,
+          toT: wPts[0].t,
+          groupId,
+          kind,
+          delta: round2(settled[0]),
+          afterP: settled[0],
+          resetsAt: wPts[0].r || win.r,
+          observedBy: wPts[0].d,
+          isReset: true,
+        })
+      }
+
+      let prevP = settled[0]
+      let prevT = wPts[0].t
+      for (let i = 1; i < wPts.length; i++) {
+        if (settled[i] > prevP) {
+          const delta = round2(settled[i] - prevP)
+          if (delta > 0) {
+            intervals.push({
+              fromT: prevT,
+              toT: wPts[i].t,
               groupId,
               kind,
-              delta: round2(curr.p),
-              afterP: curr.p,
-              resetsAt: curr.r,
-              observedBy: curr.d,
-              isReset: true,
+              delta,
+              afterP: settled[i],
+              resetsAt: wPts[i].r || win.r,
+              observedBy: wPts[i].d,
+              isReset: false,
             })
           }
-          st.prev = curr
+          prevP = settled[i]
+          prevT = wPts[i].t
         }
       }
     }
+
+    const lastPt = pts[pts.length - 1]
+    streams.set(key, {
+      prev: lastPt ? { t: lastPt.t, p: lastPt.p, r: lastPt.r, d: lastPt.d } : null,
+      intervals,
+    })
   }
 
   return { streams, groupLabels, knownQuotaGroups }
@@ -871,6 +955,30 @@ function buildUsageReport(rootDir, options = {}) {
         if (existing) existing.weight += w
         else weights.set(ev.rootKey, { weight: w, deviceId: ev.d, cid: ev.rootCid })
         totalWeight += w
+      }
+
+      // Fallback for Antigravity's ~5-minute local quota cache lag and 60s idle task polling:
+      // when an interval finds zero unconsumed tasks in its tight primary window (e.g. two devices
+      // refreshed seconds apart, or a running turn's tokens were flushed right after the quota jump),
+      // attribute proportionally to tasks active in the nearby fallback window around iv.toT.
+      if (totalWeight === 0) {
+        const fbStart = iv.toT - CACHE_LAG_FALLBACK_MS
+        const fbEnd = nextIv
+          ? Math.min(iv.toT + FALLBACK_LOOKAHEAD_MS, iv.toT + Math.floor((nextIv.toT - iv.toT) / 2))
+          : iv.toT + FALLBACK_LOOKAHEAD_MS
+        for (let i = 0; i < deltaTaskEvents.length; i++) {
+          const ev = deltaTaskEvents[i]
+          if (ev.t > fbEnd) break
+          if (ev.t < fbStart) continue
+          const gd = ev.mappedByGroup[iv.groupId]
+          if (!gd) continue
+          const w = tokenWeight(gd)
+          if (w <= 0) continue
+          const existing = weights.get(ev.rootKey)
+          if (existing) existing.weight += w
+          else weights.set(ev.rootKey, { weight: w, deviceId: ev.d, cid: ev.rootCid })
+          totalWeight += w
+        }
       }
 
       if (totalWeight > 0) {

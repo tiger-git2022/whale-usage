@@ -43,14 +43,27 @@ function formatDeltaPct(n) {
   return `+${Number.isInteger(v) ? v : v.toFixed(1)}%`
 }
 
+function formatTrimmed(val, digits) {
+  return val.toFixed(digits).replace(/\.?0+$/, '')
+}
+
 function formatTokens(n) {
-  const num = Number(n) || 0
-  if (num < 1000) return String(Math.round(num))
-  if (num >= 1000000000) return `${(num / 1000000000).toFixed(2).replace(/\.?0+$/, '')}B`
-  if (num >= 1000000) return `${(num / 1000000).toFixed(2).replace(/\.?0+$/, '')}M`
-  const k = num / 1000
-  if (k >= 100) return `${Math.round(k)}K`
-  return `${k.toFixed(1).replace(/\.0$/, '')}K`
+  const num = Math.max(0, Number(n) || 0)
+  if (num < 1e4) return String(Math.round(num))
+  if (num >= 1e12) return `${formatTrimmed(num / 1e12, 2)}万亿`
+  if (num >= 1e8) {
+    const yi = num / 1e8
+    return `${formatTrimmed(yi, yi >= 100 ? 1 : 2)}亿`
+  }
+  const wan = num / 1e4
+  if (wan >= 9999.5) return '1亿'
+  if (wan >= 1000) return `${Math.round(wan)}万`
+  if (wan >= 100) return `${formatTrimmed(wan, 1)}万`
+  return `${formatTrimmed(wan, 2)}万`
+}
+
+function formatExactTokens(n) {
+  return `${Math.round(Math.max(0, Number(n) || 0)).toLocaleString('zh-CN')} Token`
 }
 
 function formatDateInput(ms) {
@@ -238,7 +251,9 @@ function renderKpis() {
     })
   $('kpi-group-pills').replaceChildren(...pills)
 
-  $('kpi-tokens-val').textContent = formatTokens(s.tokens.total)
+  const tokVal = $('kpi-tokens-val')
+  tokVal.textContent = formatTokens(s.tokens.total)
+  tokVal.title = s.tokens.total > 0 ? formatExactTokens(s.tokens.total) : ''
   const tokParts = []
   if (s.tokens.input) tokParts.push(`输入 ${formatTokens(s.tokens.input)}`)
   if (s.tokens.cacheRead) tokParts.push(`缓存读 ${formatTokens(s.tokens.cacheRead)}`)
@@ -429,10 +444,9 @@ function renderDevices() {
     card.appendChild(head)
 
     const nums = el('div', 'device-nums')
-    nums.append(
-      el('span', 'device-pct', formatDeltaPct(d.primary)),
-      el('span', 'muted', d.tokens > 0 ? `${formatTokens(d.tokens)} tok` : d.isUnattributed ? '无本地对话记录' : '0 tok'),
-    )
+    const tokSpan = el('span', 'muted', d.tokens > 0 ? `${formatTokens(d.tokens)} tok` : d.isUnattributed ? '无本地对话记录' : '0 tok')
+    if (d.tokens > 0) tokSpan.title = formatExactTokens(d.tokens)
+    nums.append(el('span', 'device-pct', formatDeltaPct(d.primary)), tokSpan)
     card.appendChild(nums)
 
     const bar = el('div', 'progress')
@@ -567,7 +581,9 @@ function renderConversations() {
     if (c.isUnattributed) {
       tdTok.appendChild(el('span', 'muted', '-'))
     } else {
-      tdTok.appendChild(el('div', 'tok-main', `${formatTokens(c.tokens.total)} · ${c.calls} 次`))
+      const tokMain = el('div', 'tok-main', `${formatTokens(c.tokens.total)} · ${c.calls} 次`)
+      if (c.tokens.total > 0) tokMain.title = formatExactTokens(c.tokens.total)
+      tdTok.appendChild(tokMain)
       const detail = []
       if (c.tokens.input) detail.push(`输 ${formatTokens(c.tokens.input)}`)
       if (c.tokens.cacheRead) detail.push(`缓 ${formatTokens(c.tokens.cacheRead)}`)

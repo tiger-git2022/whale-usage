@@ -425,3 +425,89 @@ test('migrateDeviceHistory copies and merges JSONL files into a new sync directo
     fs.rmSync(dstRoot, { recursive: true, force: true })
   }
 })
+
+test('computeQuotaIntervals ignores expired sleep-wake cache and backward resets, and de-overshoots mid-window settlements', () => {
+  const tDay1 = Date.parse('2026-12-08T01:00:00Z')
+  const rOldWeek = '2026-12-12T21:51:53.000Z'
+  const rNewWeek = '2026-12-19T21:51:53.000Z'
+
+  const { streams } = computeQuotaIntervals([
+    // Day 1: rises from 29.4% to temporary overshoot 41.6%, then settles to 38.0%
+    { t: tDay1, d: 'pc', g: { gemini: { label: 'Gemini 模型', limits: { seven_day: { p: 29.4, r: rOldWeek } } } } },
+    { t: tDay1 + 6 * 3600000, d: 'office', g: { gemini: { label: 'Gemini 模型', limits: { seven_day: { p: 41.6, r: rOldWeek } } } } },
+    { t: tDay1 + 8 * 3600000, d: 'pc', g: { gemini: { label: 'Gemini 模型', limits: { seven_day: { p: 38.0, r: rOldWeek } } } } },
+    // Day 2: climbs from 38.0% -> 41.9% with a minor oscillation 41.9 -> 41.0 -> 41.8 -> 41.9
+    { t: tDay1 + 24 * 3600000, d: 'office', g: { gemini: { label: 'Gemini 模型', limits: { seven_day: { p: 41.9, r: rOldWeek } } } } },
+    { t: tDay1 + 24 * 3600000 + 300000, d: 'office', g: { gemini: { label: 'Gemini 模型', limits: { seven_day: { p: 41.0, r: rOldWeek } } } } },
+    { t: tDay1 + 24 * 3600000 + 600000, d: 'office', g: { gemini: { label: 'Gemini 模型', limits: { seven_day: { p: 41.8, r: rOldWeek } } } } },
+    { t: tDay1 + 25 * 3600000, d: 'pc', g: { gemini: { label: 'Gemini 模型', limits: { seven_day: { p: 41.9, r: rOldWeek } } } } },
+    // Weekly reset on 12/13 into rNewWeek at 4.0%
+    { t: Date.parse('2026-12-13T19:13:42Z'), d: 'pc', g: { gemini: { label: 'Gemini 模型', limits: { seven_day: { p: 4.0, r: rNewWeek } } } } },
+    // Monday morning: office wakes from sleep and reports stale expired Friday cache (52.4% @ rOldWeek)
+    { t: Date.parse('2026-12-14T01:39:53Z'), d: 'office', g: { gemini: { label: 'Gemini 模型', limits: { seven_day: { p: 52.4, r: rOldWeek } } } } },
+    // 5 min later office refreshes to real 4.0% @ rNewWeek, then rises to 5.5%
+    { t: Date.parse('2026-12-14T01:45:34Z'), d: 'office', g: { gemini: { label: 'Gemini 模型', limits: { seven_day: { p: 4.0, r: rNewWeek } } } } },
+    { t: Date.parse('2026-12-14T02:00:00Z'), d: 'office', g: { gemini: { label: 'Gemini 模型', limits: { seven_day: { p: 5.5, r: rNewWeek } } } } },
+  ])
+
+  const ivs = streams.get('gemini:seven_day').intervals
+  // Day 1 settled gain: 38.0 - 29.4 = 8.6 (overshoot 41.6 shaved)
+  // Day 2 gain: 41.0 - 38.0 = 3.0, then 41.8 - 41.0 = 0.8, then 41.9 - 41.8 = 0.1 -> Day 2 total = 3.9 (not swallowed!)
+  // Reset into rNewWeek: +4.0 (stale 52.4% completely ignored, no double +4.0% on recovery!)
+  // Monday growth: 5.5 - 4.0 = 1.5
+  assert.deepStrictEqual(
+    ivs.map(x => x.delta),
+    [8.6, 3, 0.8, 0.1, 4, 1.5],
+  )
+  assert.strictEqual(ivs.filter(x => x.isReset).length, 1)
+  const total = Math.round(ivs.reduce((s, x) => s + x.delta, 0) * 10) / 10
+  assert.strictEqual(total, 18) // (41.9 - 29.4) + 5.5 = 18.0
+})
+
+test('recordQuota skips limits whose reset window already expired (sleep-wake stale cache)', () => {
+  const dir = makeTempDir()
+  try {
+    const now = Date.parse('2026-12-14T01:39:53Z')
+    const rec = createHistoryRecorder({
+      getDir: () => dir,
+      getDevice: () => ({ deviceId: 'office', deviceName: 'Office' }),
+    })
+    const stale = usageSnapshot([
+      {
+        id: 'gemini',
+        label: 'Gemini 模型',
+        limits: [
+          { kind: 'five_hour', percentUsed: 11.6, resetsAt: '2026-12-11T11:40:31.000Z' },
+          { kind: 'seven_day', percentUsed: 52.4, resetsAt: '2026-12-12T21:51:53.000Z' },
+        ],
+      },
+    ])
+    assert.strictEqual(rec.recordQuota(stale, { now }), false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('stats renderer formatTokens uses Chinese 万 / 亿 / 万亿 units cleanly', () => {
+  const vm = require('vm')
+  const statsSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'stats.js'), 'utf8')
+  const match = statsSource.match(/function formatTrimmed[\s\S]*?function formatTokens\([\s\S]*?\n\}/)
+  assert.ok(match, 'formatTokens definition should exist in src/renderer/stats.js')
+  const sandbox = {}
+  vm.runInNewContext(`${match[0]}; this.formatTokens = formatTokens;`, sandbox)
+  const fmt = sandbox.formatTokens
+
+  assert.strictEqual(fmt(0), '0')
+  assert.strictEqual(fmt(8500), '8500')
+  assert.strictEqual(fmt(12600), '1.26万')
+  assert.strictEqual(fmt(215000), '21.5万')
+  assert.strictEqual(fmt(1350000), '135万')
+  assert.strictEqual(fmt(7850000), '785万')
+  assert.strictEqual(fmt(40910000), '4091万')
+  assert.strictEqual(fmt(99998000), '1亿')
+  assert.strictEqual(fmt(285350000), '2.85亿')
+  assert.strictEqual(fmt(650070000), '6.5亿')
+  assert.strictEqual(fmt(935420000), '9.35亿')
+  assert.strictEqual(fmt(12340000000), '123.4亿')
+  assert.strictEqual(fmt(1250000000000), '1.25万亿')
+})
