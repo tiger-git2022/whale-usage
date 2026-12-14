@@ -55,6 +55,7 @@ function registerIpc() {
     const report = history.buildUsageReport(config.historyDir, {
       startMs: typeof query.startMs === 'number' ? query.startMs : undefined,
       endMs: typeof query.endMs === 'number' ? query.endMs : undefined,
+      cycleId: typeof query.cycleId === 'string' ? query.cycleId : undefined,
       windowKind: query.windowKind === 'seven_day' ? 'seven_day' : 'five_hour',
       deviceId: query.deviceId || 'all',
       groupId: query.groupId || 'all',

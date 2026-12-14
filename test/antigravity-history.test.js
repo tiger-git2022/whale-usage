@@ -7,6 +7,7 @@ const {
   UNATTRIBUTED_DEVICE_ID,
   createHistoryRecorder,
   computeQuotaIntervals,
+  buildResetCycles,
   buildUsageReport,
   migrateDeviceHistory,
   generateDeviceId,
@@ -510,4 +511,82 @@ test('stats renderer formatTokens uses Chinese 万 / 亿 / 万亿 units cleanly'
   assert.strictEqual(fmt(935420000), '9.35亿')
   assert.strictEqual(fmt(12340000000), '123.4亿')
   assert.strictEqual(fmt(1250000000000), '1.25万亿')
+})
+
+test('buildResetCycles and cycleId align reports to exact weekly/5h reset boundaries (current, previous 7d, 14d)', () => {
+  const dir = makeTempDir()
+  try {
+    const rPrev = '2026-12-12T21:51:53.000Z'
+    const rCurr = '2026-12-19T21:51:53.000Z'
+    const r5h = '2026-12-14T06:45:10.000Z'
+    const now = Date.parse('2026-12-14T03:20:00.000Z')
+
+    const rec = createHistoryRecorder({
+      getDir: () => dir,
+      getDevice: () => ({ deviceId: 'pc-a', deviceName: 'PC' }),
+    })
+
+    // Previous weekly cycle (12/06 ~ 12/13 05:51+08): 0% -> 20% -> 56.1%
+    rec.recordQuota(
+      usageSnapshot([{ id: 'gemini', limits: [{ kind: 'seven_day', percentUsed: 0, resetsAt: rPrev }] }]),
+      { now: Date.parse('2026-12-06T00:00:00.000Z') },
+    )
+    rec.recordQuota(
+      usageSnapshot([{ id: 'gemini', limits: [{ kind: 'seven_day', percentUsed: 20, resetsAt: rPrev }] }]),
+      { now: Date.parse('2026-12-07T12:00:00.000Z') },
+    )
+    rec.recordQuota(
+      usageSnapshot([{ id: 'gemini', limits: [{ kind: 'seven_day', percentUsed: 56.1, resetsAt: rPrev }] }]),
+      { now: Date.parse('2026-12-12T21:50:00.000Z') },
+    )
+
+    // Current weekly cycle (12/13 05:51+08 ~ now): resets to 0.1% -> 6.3%
+    rec.recordQuota(
+      usageSnapshot([
+        {
+          id: 'gemini',
+          limits: [
+            { kind: 'five_hour', percentUsed: 0, resetsAt: r5h },
+            { kind: 'seven_day', percentUsed: 0.1, resetsAt: rCurr },
+          ],
+        },
+      ]),
+      { now: Date.parse('2026-12-12T21:55:00.000Z') },
+    )
+    rec.recordQuota(
+      usageSnapshot([
+        {
+          id: 'gemini',
+          limits: [
+            { kind: 'five_hour', percentUsed: 6.0, resetsAt: r5h },
+            { kind: 'seven_day', percentUsed: 6.3, resetsAt: rCurr },
+          ],
+        },
+      ]),
+      { now: Date.parse('2026-12-14T03:15:00.000Z') },
+    )
+
+    const cycles = buildResetCycles(dir, { now })
+    assert.strictEqual(cycles.hasWeeklyAnchor, true)
+    assert.strictEqual(cycles.hasFiveHourAnchor, true)
+    assert.strictEqual(cycles.weeklyResetAt, Date.parse(rCurr))
+    assert.ok(cycles.items.some(c => c.id === 'curr_5h'))
+    assert.ok(cycles.items.some(c => c.id === 'curr_7d'))
+    assert.ok(cycles.items.some(c => c.id === 'prev_7d'))
+    assert.ok(cycles.items.some(c => c.id === 'last_14d'))
+
+    const repCurr = buildUsageReport(dir, { now, cycleId: 'curr_7d', windowKind: 'seven_day' })
+    assert.strictEqual(repCurr.range.cycleId, 'curr_7d')
+    assert.strictEqual(repCurr.summary.sevenDay, 6.3)
+
+    const repPrev = buildUsageReport(dir, { now, cycleId: 'prev_7d', windowKind: 'seven_day' })
+    assert.strictEqual(repPrev.range.cycleId, 'prev_7d')
+    assert.strictEqual(repPrev.summary.sevenDay, 56.1)
+
+    const rep14d = buildUsageReport(dir, { now, cycleId: 'last_14d', windowKind: 'seven_day' })
+    assert.strictEqual(rep14d.range.cycleId, 'last_14d')
+    assert.strictEqual(rep14d.summary.sevenDay, 62.4) // 56.1 + 6.3
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

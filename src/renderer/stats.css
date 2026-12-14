@@ -201,10 +201,15 @@ html, body {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
 
-.custom-range {
+.custom-range,
+.cycle-range {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.cycle-range .select-input {
+  max-width: 340px;
 }
 
 .custom-range input[type="date"],

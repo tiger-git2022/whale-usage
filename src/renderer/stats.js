@@ -12,7 +12,8 @@ const GROUP_COLORS = {
 const DEVICE_PALETTE = ['#2f80ed', '#0ea5a4', '#8b5cf6', '#f59e0b', '#ec4899', '#10b981', '#6366f1']
 
 const state = {
-  rangePreset: 'today', // 'today' | '24h' | '7d' | '30d' | 'custom'
+  rangePreset: 'today', // 'today' | '24h' | '7d' | '30d' | 'cycle' | 'custom'
+  cycleId: 'curr_7d',
   customStart: '',
   customEnd: '',
   windowKind: 'five_hour', // 'five_hour' | 'seven_day'
@@ -114,6 +115,11 @@ function computeRangeMs() {
     start.setHours(0, 0, 0, 0)
     return { startMs: start.getTime(), endMs: now, bucketMode: 'day' }
   }
+  if (state.rangePreset === 'cycle') {
+    const start = new Date(now - 6 * 24 * 60 * 60 * 1000)
+    start.setHours(0, 0, 0, 0)
+    return { startMs: start.getTime(), endMs: now, bucketMode: 'auto', cycleId: state.cycleId }
+  }
   // custom
   const s = state.customStart ? new Date(`${state.customStart}T00:00:00`).getTime() : now - 7 * 24 * 60 * 60 * 1000
   const e = state.customEnd ? new Date(`${state.customEnd}T23:59:59.999`).getTime() : now
@@ -166,9 +172,41 @@ function renderHeader() {
   }
 
   const startStr = formatDateTime(rep.range.startMs)
-  const endStr = formatDateTime(rep.range.endMs)
+  const endStr = formatDateTime(rep.range.displayEndMs || rep.range.endMs)
   const updatedStr = rep.meta?.generatedAt ? shortAgo(rep.meta.generatedAt) : ''
-  $('range-caption').textContent = `${startStr} – ${endStr} · 共采样 ${rep.meta?.quotaEventCount || 0} 次额度变化 · ${updatedStr}刷新`
+  const cyclePrefix = rep.range.cycleLabel ? `${rep.range.cycleLabel} · ` : ''
+  $('range-caption').textContent = `${cyclePrefix}${startStr} – ${endStr} · 共采样 ${rep.meta?.quotaEventCount || 0} 次额度变化 · ${updatedStr}刷新`
+}
+
+function formatCycleOption(item) {
+  const startStr = formatDateTime(item.startMs)
+  const endStr = item.isCurrent ? '现在' : formatDateTime(item.displayEndMs || item.endMs)
+  return `${item.label}（${startStr} – ${endStr}）`
+}
+
+function renderCycleSelect() {
+  const select = $('cycle-select')
+  const items = state.report?.cycles?.items || []
+  if (items.length === 0) {
+    const opt = el('option', '', '暂无重置时间记录（先按近 7 天）')
+    opt.value = ''
+    select.replaceChildren(opt)
+    select.disabled = true
+    return
+  }
+  select.disabled = false
+  const hasCurrent = items.some(c => c.id === state.cycleId)
+  if (!hasCurrent) {
+    const fallback = items.find(c => c.id === 'curr_7d') || items[0]
+    state.cycleId = fallback.id
+  }
+  const nodes = items.map(item => {
+    const opt = el('option', '', formatCycleOption(item))
+    opt.value = item.id
+    if (item.id === state.cycleId) opt.selected = true
+    return opt
+  })
+  select.replaceChildren(...nodes)
 }
 
 function renderFilterChips() {
@@ -605,6 +643,7 @@ function renderConversations() {
 
 function renderAll() {
   renderHeader()
+  renderCycleSelect()
   renderFilterChips()
   renderKpis()
   renderChart()
@@ -626,6 +665,7 @@ async function loadReport() {
     const res = await window.statsApi.getReport({
       startMs: range.startMs,
       endMs: range.endMs,
+      cycleId: range.cycleId,
       bucketMode: range.bucketMode,
       windowKind: state.windowKind,
       deviceId: state.deviceId,
@@ -684,7 +724,9 @@ $('range-presets').addEventListener('click', e => {
     b.classList.toggle('active', b === btn)
   }
   const customBox = $('custom-range')
+  const cycleBox = $('cycle-range')
   if (preset === 'custom') {
+    cycleBox.classList.add('hidden')
     if (!state.customStart || !state.customEnd) {
       const now = Date.now()
       state.customEnd = formatDateInput(now)
@@ -693,10 +735,21 @@ $('range-presets').addEventListener('click', e => {
       $('date-end').value = state.customEnd
     }
     customBox.classList.remove('hidden')
+  } else if (preset === 'cycle') {
+    customBox.classList.add('hidden')
+    cycleBox.classList.remove('hidden')
+    loadReport()
   } else {
     customBox.classList.add('hidden')
+    cycleBox.classList.add('hidden')
     loadReport()
   }
+})
+
+$('cycle-select').addEventListener('change', e => {
+  if (!e.target.value) return
+  state.cycleId = e.target.value
+  loadReport()
 })
 
 $('btn-apply-custom').addEventListener('click', () => {

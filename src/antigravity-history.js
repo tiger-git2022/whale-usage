@@ -26,6 +26,9 @@ const CACHE_LAG_FALLBACK_MS = 3 * 60 * 1000
 const FALLBACK_LOOKAHEAD_MS = 75 * 1000
 const DEVICE_META_REFRESH_MS = 10 * 60 * 1000
 const PRE_RANGE_LOOKBACK_MS = 48 * 60 * 60 * 1000
+const CYCLE_DISCOVERY_LOOKBACK_MS = 35 * 24 * 60 * 60 * 1000
+const FIVE_HOUR_MS = 5 * 60 * 60 * 1000
+const SEVEN_DAY_MS = 7 * 24 * 60 * 60 * 1000
 
 const GROUP_DISPLAY = {
   gemini: { id: 'gemini', label: 'Gemini 模型', shortLabel: 'Gem', color: 'gemini', order: 0 },
@@ -843,16 +846,172 @@ function findBucket(buckets, ts) {
   return null
 }
 
+// Discovers the latest valid 5-hour and weekly reset timestamps from recent quota history
+// (independent of the currently selected view range) and builds reset-aligned cycle presets.
+function buildResetCycles(rootDir, { now = Date.now(), groupId = 'all' } = {}) {
+  const { quotaEvents } = loadAllDevicesData(rootDir, Math.max(0, now - CYCLE_DISCOVERY_LOOKBACK_MS), now)
+  const latestByGroup = new Map() // groupId -> { five_hour: { t, rMs }, seven_day: { t, rMs } }
+
+  for (const ev of quotaEvents) {
+    for (const [gid, gData] of Object.entries(ev.g || {})) {
+      if (!gData || typeof gData !== 'object') continue
+      const limits = gData.limits || {}
+      for (const kind of ['five_hour', 'seven_day']) {
+        const lim = limits[kind]
+        if (!lim?.r) continue
+        const rMs = Date.parse(lim.r)
+        if (Number.isNaN(rMs) || rMs < ev.t - EXPIRED_RESET_TOLERANCE_MS) continue
+        let slot = latestByGroup.get(gid)
+        if (!slot) {
+          slot = {}
+          latestByGroup.set(gid, slot)
+        }
+        const prev = slot[kind]
+        if (!prev || rMs > prev.rMs + SAME_RESET_TOLERANCE_MS || (Math.abs(rMs - prev.rMs) <= SAME_RESET_TOLERANCE_MS && ev.t >= prev.t)) {
+          slot[kind] = { t: ev.t, rMs }
+        }
+      }
+    }
+  }
+
+  const pickKind = kind => {
+    if (groupId && groupId !== 'all') {
+      const hit = latestByGroup.get(groupId)?.[kind]
+      return hit ? { groupId, ...hit } : null
+    }
+    if (latestByGroup.get('gemini')?.[kind]) {
+      return { groupId: 'gemini', ...latestByGroup.get('gemini')[kind] }
+    }
+    let best = null
+    for (const [gid, slot] of latestByGroup.entries()) {
+      const cur = slot[kind]
+      if (!cur) continue
+      if (!best || cur.t > best.t) best = { groupId: gid, ...cur }
+    }
+    return best
+  }
+
+  const weekly = pickKind('seven_day')
+  const fiveHour = pickKind('five_hour')
+
+  const items = []
+  let weeklyAnchorMs = null
+  let fiveHourAnchorMs = null
+
+  if (fiveHour) {
+    let rMs = fiveHour.rMs
+    while (rMs < now) rMs += FIVE_HOUR_MS
+    fiveHourAnchorMs = rMs
+    items.push({
+      id: 'curr_5h',
+      kind: 'five_hour',
+      label: '本 5h 周期',
+      startMs: rMs - FIVE_HOUR_MS,
+      endMs: now,
+      displayEndMs: now,
+      resetAt: rMs,
+      isCurrent: true,
+    })
+  }
+
+  if (weekly) {
+    let rMs = weekly.rMs
+    while (rMs < now) rMs += SEVEN_DAY_MS
+    weeklyAnchorMs = rMs
+    items.push(
+      {
+        id: 'curr_7d',
+        kind: 'seven_day',
+        label: '本周期（当前 7 天）',
+        startMs: rMs - SEVEN_DAY_MS,
+        endMs: now,
+        displayEndMs: now,
+        resetAt: rMs,
+        isCurrent: true,
+      },
+      {
+        id: 'prev_7d',
+        kind: 'seven_day',
+        label: '上个周期（上个 7 天）',
+        startMs: rMs - 2 * SEVEN_DAY_MS,
+        endMs: rMs - SEVEN_DAY_MS - 1,
+        displayEndMs: rMs - SEVEN_DAY_MS,
+        resetAt: rMs - SEVEN_DAY_MS,
+        isCurrent: false,
+      },
+      {
+        id: 'last_14d',
+        kind: 'seven_day',
+        label: '近 2 周期（14 天）',
+        startMs: rMs - 2 * SEVEN_DAY_MS,
+        endMs: now,
+        displayEndMs: now,
+        resetAt: rMs,
+        isCurrent: true,
+      },
+      {
+        id: 'prev2_7d',
+        kind: 'seven_day',
+        label: '上上个周期（再前 7 天）',
+        startMs: rMs - 3 * SEVEN_DAY_MS,
+        endMs: rMs - 2 * SEVEN_DAY_MS - 1,
+        displayEndMs: rMs - 2 * SEVEN_DAY_MS,
+        resetAt: rMs - 2 * SEVEN_DAY_MS,
+        isCurrent: false,
+      },
+      {
+        id: 'last_21d',
+        kind: 'seven_day',
+        label: '近 3 周期（21 天）',
+        startMs: rMs - 3 * SEVEN_DAY_MS,
+        endMs: now,
+        displayEndMs: now,
+        resetAt: rMs,
+        isCurrent: true,
+      },
+      {
+        id: 'last_28d',
+        kind: 'seven_day',
+        label: '近 4 周期（28 天）',
+        startMs: rMs - 4 * SEVEN_DAY_MS,
+        endMs: now,
+        displayEndMs: now,
+        resetAt: rMs,
+        isCurrent: true,
+      },
+    )
+  }
+
+  return {
+    hasWeeklyAnchor: Boolean(weeklyAnchorMs),
+    hasFiveHourAnchor: Boolean(fiveHourAnchorMs),
+    weeklyResetAt: weeklyAnchorMs,
+    fiveHourResetAt: fiveHourAnchorMs,
+    anchorGroupId: weekly?.groupId || fiveHour?.groupId || null,
+    items,
+  }
+}
+
 function buildUsageReport(rootDir, options = {}) {
   const now = typeof options.now === 'number' ? options.now : Date.now()
-  const endMs = typeof options.endMs === 'number' ? options.endMs : now
-  const startMs = typeof options.startMs === 'number' ? options.startMs : endMs - 24 * 60 * 60 * 1000
   const windowKind = options.windowKind === 'seven_day' ? 'seven_day' : 'five_hour'
   const deviceFilter = options.deviceId && options.deviceId !== 'all' ? String(options.deviceId) : 'all'
   const groupFilter = options.groupId && options.groupId !== 'all' ? String(options.groupId) : 'all'
   const currentDeviceId = options.currentDeviceId ? safeSegment(options.currentDeviceId, 'device') : ''
   const currentDeviceName = options.currentDeviceName || ''
-  const bucketMode = options.bucketMode || 'auto'
+  let bucketMode = options.bucketMode || 'auto'
+
+  const cycles = buildResetCycles(rootDir, { now, groupId: groupFilter })
+  const requestedCycleId = typeof options.cycleId === 'string' && options.cycleId ? options.cycleId : null
+  const activeCycle = requestedCycleId ? cycles.items.find(c => c.id === requestedCycleId) || null : null
+
+  let endMs = typeof options.endMs === 'number' ? options.endMs : now
+  let startMs = typeof options.startMs === 'number' ? options.startMs : endMs - 24 * 60 * 60 * 1000
+  if (activeCycle) {
+    startMs = activeCycle.startMs
+    endMs = activeCycle.endMs
+    bucketMode = activeCycle.kind === 'five_hour' ? 'hour' : 'auto'
+  }
 
   const { devices, quotaEvents, taskEvents } = loadAllDevicesData(rootDir, startMs, endMs)
   if (currentDeviceId && !devices.has(currentDeviceId)) {
@@ -1288,7 +1447,18 @@ function buildUsageReport(rootDir, options = {}) {
   const syncedDeviceCount = [...devices.keys()].length
 
   return {
-    range: { startMs, endMs, granularity, windowKind, deviceFilter, groupFilter },
+    range: {
+      startMs,
+      endMs,
+      displayEndMs: activeCycle ? activeCycle.displayEndMs : endMs,
+      cycleId: activeCycle ? activeCycle.id : null,
+      cycleLabel: activeCycle ? activeCycle.label : null,
+      granularity,
+      windowKind,
+      deviceFilter,
+      groupFilter,
+    },
+    cycles,
     summary: {
       fiveHour: round1(summaryFiveHour),
       sevenDay: round1(summarySevenDay),
@@ -1327,5 +1497,6 @@ module.exports = {
   migrateDeviceHistory,
   createHistoryRecorder,
   computeQuotaIntervals,
+  buildResetCycles,
   buildUsageReport,
 }
