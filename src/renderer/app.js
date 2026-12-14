@@ -63,20 +63,43 @@ const WORK_ACTION_SET = new Set([
 ])
 const WORK_ROTATIONS = {
   thinking: ['thinking', 'brainstorm', 'notes'],
-  coding: ['coding', 'holo_desk'],
+  coding: ['coding', 'holo_desk', 'sweat'],
   reading: ['reading', 'notes'],
   searching: ['searching', 'holo_panels'],
-  wrench: ['wrench', 'running'],
-  running: ['running', 'wrench'],
+  wrench: ['wrench', 'running', 'sweat'],
+  running: ['running', 'wrench', 'sweat'],
 }
 const AMBIENT_POOL = ['coffee', 'music', 'waiting', 'magic', 'spin', 'notes', 'reading', 'edge_peek']
+const AMBIENT_SURPRISE_POOL = [
+  'wave',
+  'proud',
+  'eat_tokens',
+  'petting',
+  'pout_turn',
+  'reset_hype',
+  'sweat',
+  'low_quota',
+  'brainstorm',
+  'holo_desk',
+  'holo_panels',
+]
+const AMBIENT_SURPRISE_CHANCE = 0.4
 const SLEEP_AFTER_MS = 5 * 60 * 1000
+const RETURN_WAVE_AFTER_MS = 60 * 1000
 const ONE_SHOT_MAX_MS = 12_000
 const AMBIENT_HOLD_MS = 7500
+const HIGH_QUOTA_5H_PCT = 50
+const HIGH_QUOTA_7D_PCT = 60
+const RESET_ADVANCE_TOLERANCE_MS = 90 * 1000
+const RUB_WINDOW_MS = 1500
+const RUB_DIST_PX = 120
+const RUB_REVERSALS = 2
+const RUB_COOLDOWN_MS = 4000
 
 let animatedSkin = false
 let skinVideos = null
 let windowVisible = true
+let hiddenAt = 0
 let activeVideoIndex = 0
 let activeClipKey = ''
 let loadingClipKey = ''
@@ -87,11 +110,12 @@ let hasActiveWait = false
 let lastInteractAt = Date.now()
 let oneShot = null // { id, token, until }
 let ambientClip = null // { id, token, until }
-let nextAmbientAt = Date.now() + 24_000
-let lastAmbientIndex = -1
+let nextAmbientAt = Date.now() + 18_000
+let recentAmbient = []
 let pokeTimestamps = []
 let lastHookEventId = null
-let quotaHighByHost = {}
+let quotaWindowState = {}
+let rubState = { lastX: null, lastDir: 0, dist: 0, reversals: 0, since: 0, cooldownUntil: 0 }
 
 function nextToken() {
   playingToken += 1
@@ -99,7 +123,7 @@ function nextToken() {
 }
 
 function scheduleNextAmbient(now = Date.now()) {
-  nextAmbientAt = now + 12_000 + Math.floor(Math.random() * 10_000)
+  nextAmbientAt = now + 10_000 + Math.floor(Math.random() * 8_000)
 }
 
 function touchActivity(now = Date.now()) {
@@ -121,7 +145,10 @@ function triggerOneShot(id, { maxMs = ONE_SHOT_MAX_MS } = {}) {
 function isHighQuota(u) {
   if (!u) return false
   const list = Array.isArray(u.limits) ? u.limits : []
-  return list.some(l => effectivePercent(l) >= 80)
+  return list.some(l => {
+    const threshold = l.kind === 'five_hour' ? HIGH_QUOTA_5H_PCT : HIGH_QUOTA_7D_PCT
+    return effectivePercent(l) >= threshold
+  })
 }
 
 function trackQuotaTransitions(u) {
@@ -129,12 +156,42 @@ function trackQuotaTransitions(u) {
   const host = hostOf(u)
   const list = Array.isArray(u.limits) ? u.limits : []
   if (!list.length) return
-  const maxPct = Math.max(...list.map(l => effectivePercent(l)))
-  const prevMax = quotaHighByHost[host]
-  quotaHighByHost[host] = maxPct
-  if (prevMax !== undefined && prevMax >= 50 && maxPct <= 10) {
-    triggerOneShot('reset_hype')
+  let resetTriggered = false
+  for (const l of list) {
+    if (!l || !l.kind) continue
+    const key = `${host}:${l.groupId || ''}:${l.kind}`
+    const currPct = effectivePercent(l)
+    const currResetMs = l.resetsAt ? Date.parse(l.resetsAt) : NaN
+    const prev = quotaWindowState[key]
+    quotaWindowState[key] = { pct: currPct, resetMs: currResetMs }
+    if (!prev) continue
+    const droppedToFresh = prev.pct >= 5 && currPct <= 2
+    const advancedWindow =
+      !Number.isNaN(prev.resetMs) &&
+      !Number.isNaN(currResetMs) &&
+      currResetMs > prev.resetMs + RESET_ADVANCE_TOLERANCE_MS &&
+      prev.pct >= 3 &&
+      currPct <= prev.pct - 3
+    if (droppedToFresh || advancedWindow) resetTriggered = true
   }
+  if (resetTriggered) triggerOneShot('reset_hype')
+}
+
+function pickAmbientId() {
+  if (!skinVideos) return null
+  const core = AMBIENT_POOL.filter(id => skinVideos[id])
+  const surprise = AMBIENT_SURPRISE_POOL.filter(id => skinVideos[id])
+  const all = [...core, ...surprise]
+  if (all.length === 0) return null
+  const useSurprise = surprise.length > 0 && (core.length === 0 || Math.random() < AMBIENT_SURPRISE_CHANCE)
+  const preferred = useSurprise ? surprise : core
+  const recentSet = new Set(recentAmbient)
+  let candidates = preferred.filter(id => !recentSet.has(id))
+  if (candidates.length === 0) candidates = all.filter(id => !recentSet.has(id))
+  if (candidates.length === 0) candidates = preferred
+  const id = candidates[Math.floor(Math.random() * candidates.length)]
+  recentAmbient = [...recentAmbient.slice(-2), id]
+  return id
 }
 
 function desiredMotion(now = Date.now()) {
@@ -183,12 +240,8 @@ function desiredMotion(now = Date.now()) {
   ambientClip = null
 
   if (windowVisible && now >= nextAmbientAt) {
-    const available = AMBIENT_POOL.filter(id => skinVideos && skinVideos[id])
-    if (available.length > 0) {
-      let idx = Math.floor(Math.random() * available.length)
-      if (available.length > 1 && idx === lastAmbientIndex) idx = (idx + 1) % available.length
-      lastAmbientIndex = idx
-      const id = available[idx]
+    const id = pickAmbientId()
+    if (id) {
       const token = nextToken()
       ambientClip = { id, token, until: now + (ONE_SHOT_ACTIONS.has(id) ? ONE_SHOT_MAX_MS : AMBIENT_HOLD_MS) }
       scheduleNextAmbient(now)
@@ -295,7 +348,8 @@ function applyAnimatedConfig(config) {
     activeClipKey = ''
     loadingClipKey = ''
     touchActivity()
-    syncMotion()
+    if (skinVideos?.wave) triggerOneShot('wave')
+    else syncMotion()
   } else {
     avatar.classList.remove('hidden-by-video')
     stopVideos()
@@ -311,16 +365,38 @@ function handlePetClickReaction() {
     triggerOneShot('wave')
     return
   }
-  pokeTimestamps = pokeTimestamps.filter(ts => now - ts < 6000)
+  pokeTimestamps = pokeTimestamps.filter(ts => now - ts < 5000)
   pokeTimestamps.push(now)
   const act = motionState.activity
   const busy = Boolean((act && WORK_ACTION_SET.has(act.state) && act.until > now) || motionState.runningTaskCount > 0)
-  if ((!busy && pokeTimestamps.length >= 5) || (busy && pokeTimestamps.length >= 3)) {
+  if ((!busy && pokeTimestamps.length >= 3) || (busy && pokeTimestamps.length >= 2)) {
     pokeTimestamps = []
     triggerOneShot('pout_turn')
     return
   }
   triggerOneShot(busy ? 'sweat' : 'petting')
+}
+
+function handlePetRubMove(clientX) {
+  if (!animatedSkin || press) return
+  const now = Date.now()
+  if (now < rubState.cooldownUntil) return
+  if (rubState.since === 0 || now - rubState.since > RUB_WINDOW_MS) {
+    rubState = { lastX: clientX, lastDir: 0, dist: 0, reversals: 0, since: now, cooldownUntil: rubState.cooldownUntil }
+    return
+  }
+  const dx = clientX - (rubState.lastX ?? clientX)
+  if (Math.abs(dx) < 3) return
+  const dir = dx > 0 ? 1 : -1
+  if (rubState.lastDir !== 0 && dir !== rubState.lastDir) rubState.reversals += 1
+  rubState.lastDir = dir
+  rubState.lastX = clientX
+  rubState.dist += Math.abs(dx)
+  if (rubState.dist >= RUB_DIST_PX && rubState.reversals >= RUB_REVERSALS) {
+    rubState = { lastX: null, lastDir: 0, dist: 0, reversals: 0, since: 0, cooldownUntil: now + RUB_COOLDOWN_MS }
+    touchActivity(now)
+    triggerOneShot('petting')
+  }
 }
 
 // ---------- numbers ----------
@@ -753,7 +829,14 @@ function onTurn(payload) {
   chime('done')
   bounce()
   const totalDelta = Object.values(deltas).reduce((sum, v) => sum + (Number.isFinite(v) ? v : 0), 0)
-  triggerOneShot(totalDelta >= 3 ? 'eat_tokens' : 'done')
+  const now = Date.now()
+  const proudActive = Boolean(oneShot && oneShot.id === 'proud' && oneShot.until > now)
+  if (totalDelta >= 2) triggerOneShot('eat_tokens')
+  else if (totalDelta >= 1) {
+    if (!proudActive) triggerOneShot('eat_tokens')
+  } else if (!proudActive) {
+    triggerOneShot('done')
+  }
   if (noteKind === 'wait') return // the wait matters more
   const children = [el('span', '', '回复完了，这轮用了')]
   const entries = Object.entries(deltas).filter(([, v]) => v > 0)
@@ -828,6 +911,21 @@ function finishPress({ commit = false, click = false } = {}) {
 
 pet.addEventListener('pointerup', () => finishPress({ commit: true, click: true }))
 pet.addEventListener('pointercancel', () => finishPress({ commit: false, click: false }))
+pet.addEventListener('dblclick', () => {
+  if (!animatedSkin) return
+  touchActivity()
+  pokeTimestamps = []
+  hideBubble()
+  triggerOneShot('pout_turn')
+})
+pet.addEventListener('mousemove', e => handlePetRubMove(e.clientX))
+pet.addEventListener('mouseleave', () => {
+  rubState.lastX = null
+  rubState.lastDir = 0
+  rubState.dist = 0
+  rubState.reversals = 0
+  rubState.since = 0
+})
 
 // Clicks on transparent parts of the window go through to the app underneath.
 let overPet = false
@@ -901,17 +999,20 @@ window.whale.onMotion(next => {
 
 window.whale.onVisible(visible => {
   const nextVisible = Boolean(visible)
+  const now = Date.now()
   const returningFromHidden = nextVisible && !windowVisible
+  if (!nextVisible && windowVisible) hiddenAt = now
   windowVisible = nextVisible
   if (returningFromHidden && animatedSkin) {
-    const wasSleeping = playingActionId === 'sleeping' || Date.now() - lastInteractAt >= SLEEP_AFTER_MS
-    touchActivity()
-    if (wasSleeping) {
+    const wasSleeping = playingActionId === 'sleeping' || now - lastInteractAt >= SLEEP_AFTER_MS
+    const awayLongEnough = hiddenAt > 0 && now - hiddenAt >= RETURN_WAVE_AFTER_MS
+    touchActivity(now)
+    if (wasSleeping || awayLongEnough) {
       triggerOneShot('wave')
       return
     }
   }
-  syncMotion()
+  syncMotion(now)
 })
 
 window.whale.onShowBubble(() => showBubble({ pin: true }))

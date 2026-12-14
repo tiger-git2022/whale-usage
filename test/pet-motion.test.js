@@ -8,12 +8,18 @@ const path = require('node:path')
 
 const {
   ANIMATION_IDS,
+  IDLE_AMBIENT_IDS,
+  IDLE_SURPRISE_IDS,
   SLEEP_AFTER_MS,
   WORK_ROTATE_MS,
   classifyToolAction,
   resolveUnpackedAssetPath,
   loadAnimatedSkinManifest,
   resolvePetMotion,
+  isHighQuotaUsage,
+  detectQuotaReset,
+  chooseTurnReaction,
+  pickNextAmbient,
 } = require('../src/pet-motion')
 const { handleEvent } = require('../antigravity-plugin/scripts/hook')
 const { readState } = require('../src/antigravity')
@@ -136,4 +142,56 @@ test('antigravity hook writes live activity states without creating waits for no
     else process.env.ANTIGRAVITY_WHALE_DIR = prevEnv
     fs.rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+test('high quota threshold, reset hype detection, turn reaction, and expanded ambient selection', () => {
+  const now = Date.parse('2026-12-14T04:00:00Z')
+  const future = '2026-12-14T09:00:00Z'
+
+  // Relaxed high-quota thresholds: 50% for 5h, 60% for weekly
+  assert.equal(isHighQuotaUsage({ limits: [{ kind: 'five_hour', percentUsed: 49, resetsAt: future }] }, now), false)
+  assert.equal(isHighQuotaUsage({ limits: [{ kind: 'five_hour', percentUsed: 50, resetsAt: future }] }, now), true)
+  assert.equal(isHighQuotaUsage({ limits: [{ kind: 'seven_day', percentUsed: 59, resetsAt: future }] }, now), false)
+  assert.equal(isHighQuotaUsage({ limits: [{ kind: 'seven_day', percentUsed: 60, resetsAt: future }] }, now), true)
+
+  // Reset detection triggers on realistic 5h reset (e.g. 12% -> 0%) without requiring >= 50%
+  const prev = {}
+  assert.equal(
+    detectQuotaReset(prev, { host: 'antigravity', limits: [{ groupId: 'gemini', kind: 'five_hour', percentUsed: 12, resetsAt: future }] }, now),
+    false,
+  )
+  assert.equal(
+    detectQuotaReset(
+      prev,
+      { host: 'antigravity', limits: [{ groupId: 'gemini', kind: 'five_hour', percentUsed: 14, resetsAt: future }] },
+      now + 60_000,
+    ),
+    false,
+  )
+  assert.equal(
+    detectQuotaReset(
+      prev,
+      { host: 'antigravity', limits: [{ groupId: 'gemini', kind: 'five_hour', percentUsed: 0, resetsAt: '2026-12-14T14:00:00Z' }] },
+      now + 5 * 3600_000,
+    ),
+    true,
+  )
+
+  // Turn reaction preserves active `proud` instead of overwriting it with `done`, and triggers eat_tokens on >= 1%
+  const activeProud = { id: 'proud', until: now + 5000 }
+  assert.equal(chooseTurnReaction({ totalDelta: 0, currentOneShot: activeProud, now }), null)
+  assert.equal(chooseTurnReaction({ totalDelta: 1, currentOneShot: activeProud, now }), null)
+  assert.equal(chooseTurnReaction({ totalDelta: 2, currentOneShot: activeProud, now }), 'eat_tokens')
+  assert.equal(chooseTurnReaction({ totalDelta: 1, currentOneShot: null, now }), 'eat_tokens')
+  assert.equal(chooseTurnReaction({ totalDelta: 0, currentOneShot: null, now }), 'done')
+
+  // Ambient selection mixes core and surprise pools and avoids recent repeats
+  const allVideos = Object.fromEntries(ANIMATION_IDS.map(id => [id, `file:///${id}.webm`]))
+  const surprisePick = pickNextAmbient({ availableVideos: allVideos, recentIds: ['wave'], rng: () => 0.0 })
+  assert.ok(IDLE_SURPRISE_IDS.includes(surprisePick))
+  assert.notEqual(surprisePick, 'wave')
+
+  const corePick = pickNextAmbient({ availableVideos: allVideos, recentIds: ['coffee'], rng: () => 0.99 })
+  assert.ok(IDLE_AMBIENT_IDS.includes(corePick))
+  assert.notEqual(corePick, 'coffee')
 })

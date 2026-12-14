@@ -68,17 +68,33 @@ const WORK_STATES = new Set([
 
 const WORK_ROTATIONS = {
   thinking: ['thinking', 'brainstorm', 'notes'],
-  coding: ['coding', 'holo_desk'],
+  coding: ['coding', 'holo_desk', 'sweat'],
   reading: ['reading', 'notes'],
   searching: ['searching', 'holo_panels'],
-  wrench: ['wrench', 'running'],
-  running: ['running', 'wrench'],
+  wrench: ['wrench', 'running', 'sweat'],
+  running: ['running', 'wrench', 'sweat'],
 }
 
 const IDLE_AMBIENT_IDS = ['coffee', 'music', 'waiting', 'magic', 'spin', 'notes', 'reading', 'edge_peek']
+const IDLE_SURPRISE_IDS = [
+  'wave',
+  'proud',
+  'eat_tokens',
+  'petting',
+  'pout_turn',
+  'reset_hype',
+  'sweat',
+  'low_quota',
+  'brainstorm',
+  'holo_desk',
+  'holo_panels',
+]
 
 const SLEEP_AFTER_MS = 5 * 60 * 1000
 const WORK_ROTATE_MS = 6500
+const HIGH_QUOTA_5H_PCT = 50
+const HIGH_QUOTA_7D_PCT = 60
+const RESET_ADVANCE_TOLERANCE_MS = 90 * 1000
 
 // Maps Antigravity / Claude Code tool names to semantic pet work states.
 function classifyToolAction(toolName) {
@@ -193,18 +209,94 @@ function resolvePetMotion({
   return { id: 'idle', loop: true }
 }
 
+function effectiveLimitPercent(limit, now = Date.now()) {
+  if (!limit || typeof limit.percentUsed !== 'number' || !Number.isFinite(limit.percentUsed)) return 0
+  if (limit.resetsAt && Date.parse(limit.resetsAt) <= now) return 0
+  return limit.percentUsed
+}
+
+function isHighQuotaUsage(usage, now = Date.now()) {
+  if (!usage || !Array.isArray(usage.limits)) return false
+  return usage.limits.some(limit => {
+    const pct = effectiveLimitPercent(limit, now)
+    const threshold = limit.kind === 'five_hour' ? HIGH_QUOTA_5H_PCT : HIGH_QUOTA_7D_PCT
+    return pct >= threshold
+  })
+}
+
+// Tracks per-window quota percentages/reset times and returns true when any window genuinely resets.
+function detectQuotaReset(prevMap, usage, now = Date.now()) {
+  if (!prevMap || !usage || !Array.isArray(usage.limits) || usage.limits.length === 0) return false
+  const host = usage.host || 'claude'
+  let resetTriggered = false
+  for (const limit of usage.limits) {
+    if (!limit || !limit.kind) continue
+    const key = `${host}:${limit.groupId || ''}:${limit.kind}`
+    const currPct = effectiveLimitPercent(limit, now)
+    const currResetMs = limit.resetsAt ? Date.parse(limit.resetsAt) : NaN
+    const prev = prevMap[key]
+    prevMap[key] = { pct: currPct, resetMs: currResetMs }
+    if (!prev) continue
+    const droppedToFresh = prev.pct >= 5 && currPct <= 2
+    const advancedWindow =
+      !Number.isNaN(prev.resetMs) &&
+      !Number.isNaN(currResetMs) &&
+      currResetMs > prev.resetMs + RESET_ADVANCE_TOLERANCE_MS &&
+      prev.pct >= 3 &&
+      currPct <= prev.pct - 3
+    if (droppedToFresh || advancedWindow) resetTriggered = true
+  }
+  return resetTriggered
+}
+
+// Chooses the one-shot celebration for a completed turn without clobbering an active `proud` clip.
+function chooseTurnReaction({ totalDelta = 0, currentOneShot = null, now = Date.now() } = {}) {
+  const proudActive = Boolean(
+    currentOneShot && currentOneShot.id === 'proud' && (!Number.isFinite(currentOneShot.until) || currentOneShot.until > now),
+  )
+  if (totalDelta >= 2) return 'eat_tokens'
+  if (totalDelta >= 1) return proudActive ? null : 'eat_tokens'
+  return proudActive ? null : 'done'
+}
+
+// Picks the next idle ambient clip, blending everyday chill actions with occasional surprise actions
+// (wave, proud, eat_tokens, petting, pout_turn, reset_hype, low_quota, etc.) without repeating recent picks.
+function pickNextAmbient({ availableVideos = {}, recentIds = [], rng = Math.random, surpriseChance = 0.4 } = {}) {
+  const core = IDLE_AMBIENT_IDS.filter(id => availableVideos[id])
+  const surprise = IDLE_SURPRISE_IDS.filter(id => availableVideos[id])
+  const all = [...core, ...surprise]
+  if (all.length === 0) return null
+
+  const useSurprise = surprise.length > 0 && (core.length === 0 || rng() < surpriseChance)
+  const preferred = useSurprise ? surprise : core
+  const recentSet = new Set(recentIds)
+  let candidates = preferred.filter(id => !recentSet.has(id))
+  if (candidates.length === 0) candidates = all.filter(id => !recentSet.has(id))
+  if (candidates.length === 0) candidates = preferred
+  const idx = Math.min(candidates.length - 1, Math.floor(rng() * candidates.length))
+  return candidates[idx]
+}
+
 module.exports = {
   ANIMATION_IDS,
   ONE_SHOT_IDS,
   WORK_STATES,
   WORK_ROTATIONS,
   IDLE_AMBIENT_IDS,
+  IDLE_SURPRISE_IDS,
   SLEEP_AFTER_MS,
   WORK_ROTATE_MS,
+  HIGH_QUOTA_5H_PCT,
+  HIGH_QUOTA_7D_PCT,
   classifyToolAction,
   resolveUnpackedAssetPath,
   loadAnimatedSkinManifest,
   isWorkState,
   pickWorkPose,
   resolvePetMotion,
+  effectiveLimitPercent,
+  isHighQuotaUsage,
+  detectQuotaReset,
+  chooseTurnReaction,
+  pickNextAmbient,
 }
