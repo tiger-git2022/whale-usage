@@ -12,10 +12,14 @@ const {
   IDLE_SURPRISE_IDS,
   SLEEP_AFTER_MS,
   WORK_ROTATE_MS,
+  ONE_SHOT_MAX_MS,
+  AMBIENT_MAX_MS,
+  MAX_CYCLE_WAIT_MS,
   classifyToolAction,
   resolveUnpackedAssetPath,
   loadAnimatedSkinManifest,
   resolvePetMotion,
+  shouldInterruptPlayback,
   isHighQuotaUsage,
   detectQuotaReset,
   chooseTurnReaction,
@@ -194,4 +198,115 @@ test('high quota threshold, reset hype detection, turn reaction, and expanded am
   const corePick = pickNextAmbient({ availableVideos: allVideos, recentIds: ['coffee'], rng: () => 0.99 })
   assert.ok(IDLE_AMBIENT_IDS.includes(corePick))
   assert.notEqual(corePick, 'coffee')
+})
+
+test('work rotations and idle ambient clips play full single cycles without mid-clip cutoffs', () => {
+  const now = 2_000_000
+  const base = { now, lastInteractAt: now - 5_000 }
+
+  // Safety timeouts and fallback rotation interval must exceed the ~10.04s WebM clip duration
+  assert.ok(WORK_ROTATE_MS > 10_040)
+  assert.ok(ONE_SHOT_MAX_MS > 10_040)
+  assert.ok(AMBIENT_MAX_MS > 10_040)
+
+  // Cycle-based work rotation advances only when workCycle increments (on video `ended`)
+  const coding0 = resolvePetMotion({
+    ...base,
+    activity: { state: 'coding', startedAt: now, until: now + 90_000 },
+    workCycle: 0,
+  })
+  assert.equal(coding0.id, 'coding')
+  assert.equal(coding0.loop, false)
+  assert.equal(coding0.rotateWork, true)
+
+  const coding1 = resolvePetMotion({
+    ...base,
+    activity: { state: 'coding', startedAt: now, until: now + 90_000 },
+    workCycle: 1,
+  })
+  assert.equal(coding1.id, 'holo_desk')
+  assert.equal(coding1.loop, false)
+
+  const coding2 = resolvePetMotion({
+    ...base,
+    activity: { state: 'coding', startedAt: now, until: now + 90_000 },
+    workCycle: 2,
+  })
+  assert.equal(coding2.id, 'sweat')
+  assert.equal(coding2.loop, false)
+
+  // Non-one-shot idle ambient clips (e.g. music, holo_desk) also use loop:false so they finish 1 full cycle
+  const ambientMusic = resolvePetMotion({
+    ...base,
+    ambient: { id: 'music', token: 7, until: now + AMBIENT_MAX_MS },
+  })
+  assert.equal(ambientMusic.id, 'music')
+  assert.equal(ambientMusic.loop, false)
+  assert.equal(ambientMusic.source, 'ambient')
+})
+
+test('shouldInterruptPlayback prevents mid-clip snap-backs while preserving urgent interactions', () => {
+  const now = 5_000_000
+  const playing = (id, extra = {}) => ({ id, startedAt: now - 3000, ended: false, ...extra })
+
+  // Non-urgent transitions wait for the current clip to finish its full cycle
+  assert.equal(shouldInterruptPlayback(playing('thinking'), { id: 'reading', source: 'work' }, { now }), false)
+  assert.equal(shouldInterruptPlayback(playing('coding'), { id: 'idle', source: 'idle' }, { now }), false)
+  assert.equal(shouldInterruptPlayback(playing('music'), { id: 'idle', source: 'idle' }, { now }), false)
+  assert.equal(shouldInterruptPlayback(playing('music'), { id: 'thinking', source: 'work' }, { now }), false)
+  assert.equal(
+    shouldInterruptPlayback(playing('thinking'), { id: 'done', source: 'oneShot', token: 2, urgent: false }, { now }),
+    false,
+  )
+  assert.equal(shouldInterruptPlayback(playing('low_quota'), { id: 'idle', source: 'idle' }, { now }), false)
+
+  // Same clip never interrupts or restarts itself (including dangling, error, and active urgent one-shot)
+  assert.equal(shouldInterruptPlayback(playing('dangling'), { id: 'dangling', source: 'drag' }, { now }), false)
+  assert.equal(shouldInterruptPlayback(playing('error'), { id: 'error', source: 'error' }, { now }), false)
+  assert.equal(
+    shouldInterruptPlayback(
+      playing('petting', { token: 5, source: 'oneShot' }),
+      { id: 'petting', token: 5, source: 'oneShot', urgent: true },
+      { now },
+    ),
+    false,
+  )
+
+  // A new urgent user interaction token restarts immediately
+  assert.equal(
+    shouldInterruptPlayback(
+      playing('petting', { token: 5, source: 'oneShot' }),
+      { id: 'petting', token: 6, source: 'oneShot', urgent: true },
+      { now },
+    ),
+    true,
+  )
+  assert.equal(
+    shouldInterruptPlayback(playing('music'), { id: 'petting', token: 9, source: 'oneShot', urgent: true }, { now }),
+    true,
+  )
+
+  // Leaving idle, dragging/releasing, waking from sleep, error, finished clip, or stall watchdog interrupt immediately
+  assert.equal(shouldInterruptPlayback(playing('idle'), { id: 'thinking', source: 'work' }, { now }), true)
+  assert.equal(shouldInterruptPlayback(playing('coding'), { id: 'dangling', source: 'drag' }, { now }), true)
+  assert.equal(shouldInterruptPlayback(playing('dangling'), { id: 'idle', source: 'idle' }, { now }), true)
+  assert.equal(shouldInterruptPlayback(playing('sleeping'), { id: 'thinking', source: 'work' }, { now }), true)
+  assert.equal(shouldInterruptPlayback(playing('coding'), { id: 'error', source: 'error' }, { now }), true)
+  assert.equal(
+    shouldInterruptPlayback({ id: 'coding', startedAt: now - 10_000, ended: true }, { id: 'idle' }, { now }),
+    true,
+  )
+  assert.equal(
+    shouldInterruptPlayback(
+      { id: 'coding', startedAt: now - MAX_CYCLE_WAIT_MS - 1, ended: false },
+      { id: 'idle' },
+      { now },
+    ),
+    true,
+  )
+
+  // Turn reaction does not cut off a `done`/`proud` clip that is already visibly playing
+  const activeDone = { id: 'done', until: now + 10_000 }
+  assert.equal(chooseTurnReaction({ totalDelta: 5, currentOneShot: activeDone, now, activePlayedMs: 1200 }), null)
+  assert.equal(chooseTurnReaction({ totalDelta: 5, currentOneShot: activeDone, now, activePlayedMs: 100 }), 'eat_tokens')
 })

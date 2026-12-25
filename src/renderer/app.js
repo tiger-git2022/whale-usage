@@ -36,61 +36,22 @@ let initializedHosts = new Set()
 
 // ---------- animated WebM skin controller ----------
 
-const ONE_SHOT_ACTIONS = new Set([
-  'wave',
-  'spin',
-  'eat_tokens',
-  'pout_turn',
-  'petting',
-  'done',
-  'proud',
-  'reset_hype',
-  'coffee',
-  'magic',
-])
-const WORK_ACTION_SET = new Set([
-  'thinking',
-  'brainstorm',
-  'coding',
-  'holo_desk',
-  'reading',
-  'notes',
-  'searching',
-  'holo_panels',
-  'running',
-  'wrench',
-  'sweat',
-])
-const WORK_ROTATIONS = {
-  thinking: ['thinking', 'brainstorm', 'notes'],
-  coding: ['coding', 'holo_desk', 'sweat'],
-  reading: ['reading', 'notes'],
-  searching: ['searching', 'holo_panels'],
-  wrench: ['wrench', 'running', 'sweat'],
-  running: ['running', 'wrench', 'sweat'],
-}
-const AMBIENT_POOL = ['coffee', 'music', 'waiting', 'magic', 'spin', 'notes', 'reading', 'edge_peek']
-const AMBIENT_SURPRISE_POOL = [
-  'wave',
-  'proud',
-  'eat_tokens',
-  'petting',
-  'pout_turn',
-  'reset_hype',
-  'sweat',
-  'low_quota',
-  'brainstorm',
-  'holo_desk',
-  'holo_panels',
-]
-const AMBIENT_SURPRISE_CHANCE = 0.4
-const SLEEP_AFTER_MS = 5 * 60 * 1000
+const PetMotion = window.PetMotion
+const {
+  WORK_STATES: WORK_ACTION_SET,
+  SLEEP_AFTER_MS,
+  ONE_SHOT_MAX_MS,
+  AMBIENT_MAX_MS,
+  isHighQuotaUsage,
+  detectQuotaReset,
+  pickNextAmbient,
+  resolvePetMotion,
+  shouldInterruptPlayback,
+  chooseTurnReaction,
+} = PetMotion
+
 const RETURN_WAVE_AFTER_MS = 60 * 1000
-const ONE_SHOT_MAX_MS = 12_000
-const AMBIENT_HOLD_MS = 7500
-const HIGH_QUOTA_5H_PCT = 50
-const HIGH_QUOTA_7D_PCT = 60
-const RESET_ADVANCE_TOLERANCE_MS = 90 * 1000
+const AMBIENT_SURPRISE_CHANCE = 0.4
 const RUB_WINDOW_MS = 1500
 const RUB_DIST_PX = 120
 const RUB_REVERSALS = 2
@@ -100,16 +61,20 @@ let animatedSkin = false
 let skinVideos = null
 let windowVisible = true
 let hiddenAt = 0
+let pausedAt = 0
 let activeVideoIndex = 0
-let activeClipKey = ''
+let activeClip = null // { key, id, loop, source, token, workBase, rotateWork, startedAt, ended }
 let loadingClipKey = ''
+let loadSeq = 0
 let playingActionId = null
 let playingToken = 0
 let motionState = { host: 'claude', activity: null, runningTaskCount: 0 }
 let hasActiveWait = false
 let lastInteractAt = Date.now()
-let oneShot = null // { id, token, until }
-let ambientClip = null // { id, token, until }
+let oneShot = null // { id, token, until, urgent, started }
+let ambientClip = null // { id, token, until, started }
+let activeWorkBase = null
+let workCycle = 0
 let nextAmbientAt = Date.now() + 18_000
 let recentAmbient = []
 let pokeTimestamps = []
@@ -131,156 +96,200 @@ function touchActivity(now = Date.now()) {
   scheduleNextAmbient(now)
 }
 
-function triggerOneShot(id, { maxMs = ONE_SHOT_MAX_MS } = {}) {
+function triggerOneShot(id, { maxMs = ONE_SHOT_MAX_MS, urgent = false } = {}) {
   if (!animatedSkin || !skinVideos) return
   const resolved = skinVideos[id] ? id : null
   if (!resolved) return
   const now = Date.now()
   ambientClip = null
-  oneShot = { id: resolved, token: nextToken(), until: now + maxMs }
+  oneShot = { id: resolved, token: nextToken(), until: now + maxMs, urgent: Boolean(urgent), started: false }
   scheduleNextAmbient(now)
   syncMotion(now)
 }
 
-function isHighQuota(u) {
-  if (!u) return false
-  const list = Array.isArray(u.limits) ? u.limits : []
-  return list.some(l => {
-    const threshold = l.kind === 'five_hour' ? HIGH_QUOTA_5H_PCT : HIGH_QUOTA_7D_PCT
-    return effectivePercent(l) >= threshold
-  })
-}
-
 function trackQuotaTransitions(u) {
   if (!u) return
-  const host = hostOf(u)
-  const list = Array.isArray(u.limits) ? u.limits : []
-  if (!list.length) return
-  let resetTriggered = false
-  for (const l of list) {
-    if (!l || !l.kind) continue
-    const key = `${host}:${l.groupId || ''}:${l.kind}`
-    const currPct = effectivePercent(l)
-    const currResetMs = l.resetsAt ? Date.parse(l.resetsAt) : NaN
-    const prev = quotaWindowState[key]
-    quotaWindowState[key] = { pct: currPct, resetMs: currResetMs }
-    if (!prev) continue
-    const droppedToFresh = prev.pct >= 5 && currPct <= 2
-    const advancedWindow =
-      !Number.isNaN(prev.resetMs) &&
-      !Number.isNaN(currResetMs) &&
-      currResetMs > prev.resetMs + RESET_ADVANCE_TOLERANCE_MS &&
-      prev.pct >= 3 &&
-      currPct <= prev.pct - 3
-    if (droppedToFresh || advancedWindow) resetTriggered = true
+  if (detectQuotaReset(quotaWindowState, { ...u, host: hostOf(u) }, Date.now())) {
+    triggerOneShot('reset_hype', { urgent: false })
   }
-  if (resetTriggered) triggerOneShot('reset_hype')
 }
 
 function pickAmbientId() {
   if (!skinVideos) return null
-  const core = AMBIENT_POOL.filter(id => skinVideos[id])
-  const surprise = AMBIENT_SURPRISE_POOL.filter(id => skinVideos[id])
-  const all = [...core, ...surprise]
-  if (all.length === 0) return null
-  const useSurprise = surprise.length > 0 && (core.length === 0 || Math.random() < AMBIENT_SURPRISE_CHANCE)
-  const preferred = useSurprise ? surprise : core
-  const recentSet = new Set(recentAmbient)
-  let candidates = preferred.filter(id => !recentSet.has(id))
-  if (candidates.length === 0) candidates = all.filter(id => !recentSet.has(id))
-  if (candidates.length === 0) candidates = preferred
-  const id = candidates[Math.floor(Math.random() * candidates.length)]
-  recentAmbient = [...recentAmbient.slice(-2), id]
+  const id = pickNextAmbient({
+    availableVideos: skinVideos,
+    recentIds: recentAmbient,
+    surpriseChance: AMBIENT_SURPRISE_CHANCE,
+  })
+  if (id) recentAmbient = [...recentAmbient.slice(-2), id]
   return id
 }
 
-function desiredMotion(now = Date.now()) {
-  if (press?.moved) return { id: 'dangling', loop: true }
-
+function currentWorkBaseOf(now = Date.now()) {
   const act = motionState.activity
-  if (act && Number.isFinite(act.errorUntil) && act.errorUntil > now) {
-    return { id: 'error', loop: true }
+  if (act && WORK_ACTION_SET.has(act.state) && Number.isFinite(act.until) && act.until > now) {
+    return act.state
+  }
+  if (motionState.runningTaskCount > 0) return 'thinking'
+  return null
+}
+
+function desiredMotion(now = Date.now()) {
+  if (oneShot && oneShot.until <= now) oneShot = null
+  if (ambientClip && ambientClip.until <= now) {
+    ambientClip = null
+    scheduleNextAmbient(now)
   }
 
-  if (oneShot && oneShot.until > now) {
-    return { id: oneShot.id, loop: false, token: oneShot.token }
-  }
-  oneShot = null
+  const curWorkBase = currentWorkBaseOf(now)
+  const effectiveCycle = curWorkBase && curWorkBase === activeWorkBase ? workCycle : 0
 
-  const hookWorkActive = act && WORK_ACTION_SET.has(act.state) && Number.isFinite(act.until) && act.until > now
-  if (hookWorkActive) {
-    const pool = WORK_ROTATIONS[act.state]
-    const id = pool && pool.length > 1
-      ? pool[Math.floor(Math.max(0, now - (act.startedAt || act.updatedAt || 0)) / 6500) % pool.length]
-      : act.state
-    return { id, loop: true }
-  }
+  let target = resolvePetMotion({
+    now,
+    dragging: Boolean(press?.moved),
+    activity: motionState.activity,
+    runningTaskCount: motionState.runningTaskCount,
+    hasWait: hasActiveWait,
+    highQuota: isHighQuotaUsage(usage, now),
+    lastInteractAt,
+    oneShot,
+    ambient: ambientClip,
+    workCycle: effectiveCycle,
+    sleepingAfterMs: SLEEP_AFTER_MS,
+  })
 
-  if (motionState.runningTaskCount > 0) {
-    const pool = WORK_ROTATIONS.thinking
-    return { id: pool[Math.floor(now / 6500) % pool.length], loop: true }
-  }
-
-  if (hasActiveWait) {
-    return { id: 'edge_peek', loop: true }
-  }
-
-  const lastActive = Math.max(lastInteractAt, Number.isFinite(act?.updatedAt) ? act.updatedAt : 0)
-  if (now - lastActive >= SLEEP_AFTER_MS) {
-    return { id: 'sleeping', loop: true }
-  }
-
-  if (isHighQuota(usage)) {
-    return { id: 'low_quota', loop: true }
-  }
-
-  if (ambientClip && ambientClip.until > now) {
-    return { id: ambientClip.id, loop: !ONE_SHOT_ACTIONS.has(ambientClip.id), token: ambientClip.token }
-  }
-  ambientClip = null
-
-  if (windowVisible && now >= nextAmbientAt) {
+  // Only roll a new idle ambient clip when we are actually in idle (or current clip has finished),
+  // so we never start an ambient countdown while another animation is still finishing its cycle.
+  const canStartAmbient = !activeClip || activeClip.ended || activeClip.id === 'idle'
+  if (target.source === 'idle' && windowVisible && canStartAmbient && now >= nextAmbientAt) {
     const id = pickAmbientId()
     if (id) {
       const token = nextToken()
-      ambientClip = { id, token, until: now + (ONE_SHOT_ACTIONS.has(id) ? ONE_SHOT_MAX_MS : AMBIENT_HOLD_MS) }
-      scheduleNextAmbient(now)
-      return { id, loop: !ONE_SHOT_ACTIONS.has(id), token }
+      ambientClip = { id, token, until: now + AMBIENT_MAX_MS, started: false }
+      target = { id, loop: false, token, source: 'ambient' }
     }
   }
 
-  return { id: 'idle', loop: true }
+  return target
+}
+
+function clearVideoHandlers(v) {
+  v.onended = null
+  v.onloadeddata = null
+  v.onseeked = null
+  v.onerror = null
 }
 
 function stopVideos() {
+  loadSeq += 1
+  loadingClipKey = ''
+  activeClip = null
+  activeWorkBase = null
+  workCycle = 0
+  playingActionId = null
   for (const v of videoSlots) {
+    clearVideoHandlers(v)
     v.pause()
     v.classList.remove('active')
     v.removeAttribute('src')
+    delete v.dataset.src
     v.load()
   }
-  activeClipKey = ''
-  loadingClipKey = ''
-  playingActionId = null
 }
 
-function showVideoSlot(slotIndex, key) {
+function showVideoSlot(slotIndex, clip) {
   activeVideoIndex = slotIndex
-  activeClipKey = key
-  if (loadingClipKey === key) loadingClipKey = ''
+  activeClip = clip
+  playingActionId = clip.id
+  if (loadingClipKey === clip.key) loadingClipKey = ''
   for (let i = 0; i < videoSlots.length; i++) {
     const active = i === slotIndex
     videoSlots[i].classList.toggle('active', active)
-    if (!active) videoSlots[i].pause()
+    if (!active) {
+      clearVideoHandlers(videoSlots[i])
+      videoSlots[i].pause()
+    }
   }
   avatar.classList.add('hidden-by-video')
+}
+
+function onActiveClipEnded(endedKey) {
+  if (!activeClip || activeClip.key !== endedKey || activeClip.ended) return
+  const now = Date.now()
+  activeClip.ended = true
+  if (oneShot && activeClip.source === 'oneShot' && oneShot.token === activeClip.token) {
+    oneShot = null
+  }
+  if (ambientClip && activeClip.source === 'ambient' && ambientClip.token === activeClip.token) {
+    ambientClip = null
+    scheduleNextAmbient(now)
+  }
+  if (activeClip.rotateWork) {
+    const curBase = currentWorkBaseOf(now)
+    if (curBase && curBase === activeClip.workBase) {
+      workCycle += 1
+    } else {
+      workCycle = 0
+    }
+  }
+  syncMotion(now)
+}
+
+function bindActiveVideoEvents(video, clip) {
+  video.loop = Boolean(clip.loop)
+  video.onended = () => onActiveClipEnded(clip.key)
+  video.onerror = () => onActiveClipEnded(clip.key)
+}
+
+function markClipActivated(clip) {
+  if (clip.source === 'work') {
+    if (activeWorkBase !== clip.workBase) {
+      activeWorkBase = clip.workBase
+      workCycle = 0
+    }
+  } else if (clip.source !== 'oneShot') {
+    activeWorkBase = null
+    workCycle = 0
+  }
+  if (clip.source === 'oneShot' && oneShot && oneShot.token === clip.token) {
+    oneShot.started = true
+    oneShot.until = clip.startedAt + ONE_SHOT_MAX_MS
+  }
+  if (clip.source === 'ambient' && ambientClip && ambientClip.token === clip.token) {
+    ambientClip.started = true
+    ambientClip.until = clip.startedAt + AMBIENT_MAX_MS
+  }
+}
+
+// Quietly preloads the upcoming clip into the standby video slot while the current clip finishes
+// its cycle, so the transition at `ended` happens with zero frame stall.
+function preloadStandby(url) {
+  if (!url || loadingClipKey) return
+  const standby = videoSlots[1 - activeVideoIndex]
+  if (standby.dataset.src === url) {
+    if (standby.readyState >= 2 && standby.currentTime > 0.05 && !standby.seeking) {
+      standby.currentTime = 0
+    }
+    return
+  }
+  clearVideoHandlers(standby)
+  standby.pause()
+  standby.loop = false
+  standby.dataset.src = url
+  standby.src = url
+  standby.load()
 }
 
 function syncMotion(now = Date.now()) {
   if (!animatedSkin || !skinVideos) return
   if (!windowVisible) {
+    loadSeq += 1
     loadingClipKey = ''
-    for (const v of videoSlots) v.pause()
+    for (const v of videoSlots) {
+      v.onloadeddata = null
+      v.onseeked = null
+      v.pause()
+    }
     return
   }
 
@@ -289,43 +298,138 @@ function syncMotion(now = Date.now()) {
   const url = skinVideos[resolvedId]
   if (!url) return
 
-  const key = `${resolvedId}:${target.loop ? 'loop' : target.token}`
-  if (key === activeClipKey) {
-    const cur = videoSlots[activeVideoIndex]
-    if (cur.paused && cur.readyState >= 2) cur.play().catch(() => {})
+  const keyPart = target.loop
+    ? 'loop'
+    : target.token ?? `${target.source || 'clip'}:${target.workBase || ''}:${target.cycle ?? 0}`
+  const key = `${resolvedId}:${keyPart}`
+
+  const curVideo = videoSlots[activeVideoIndex]
+  if (activeClip && !activeClip.ended && curVideo && curVideo.ended) {
+    onActiveClipEnded(activeClip.key)
     return
   }
+  const curPlaying = Boolean(activeClip && !activeClip.ended && curVideo && !curVideo.ended && curVideo.readyState >= 2)
+  const isUrgentRestart = Boolean(
+    target.urgent &&
+      target.source === 'oneShot' &&
+      target.token !== undefined &&
+      activeClip &&
+      target.token !== activeClip.token,
+  )
+
+  // Same clip already playing and no urgent restart requested: keep playing uninterrupted.
+  if (curPlaying && activeClip.id === resolvedId && !isUrgentRestart) {
+    // Cancel any stale background load so an outdated clip can never swap in later.
+    if (loadingClipKey) {
+      loadSeq += 1
+      loadingClipKey = ''
+      clearVideoHandlers(videoSlots[1 - activeVideoIndex])
+    }
+    activeClip.loop = Boolean(target.loop)
+    activeClip.source = target.source || activeClip.source
+    activeClip.workBase = target.workBase || null
+    activeClip.rotateWork = Boolean(target.rotateWork)
+    if (target.token !== undefined) activeClip.token = target.token
+    bindActiveVideoEvents(curVideo, activeClip)
+    if (curVideo.paused) curVideo.play().catch(() => {})
+    if (activeClip.rotateWork && activeClip.workBase) {
+      const nextPose = PetMotion.pickWorkPose(activeClip.workBase, now, 0, workCycle + 1)
+      if (nextPose && nextPose !== resolvedId && skinVideos[nextPose]) {
+        preloadStandby(skinVideos[nextPose])
+      }
+    }
+    return
+  }
+
+  // Decide whether we can switch immediately or should let the current clip finish its full cycle.
+  const canInterrupt =
+    !curPlaying || shouldInterruptPlayback(activeClip, { ...target, id: resolvedId }, { now })
+
+  if (!canInterrupt) {
+    // Cancel any stale pending load and let the current video finish naturally at `ended`.
+    if (loadingClipKey) {
+      loadSeq += 1
+      loadingClipKey = ''
+      clearVideoHandlers(videoSlots[1 - activeVideoIndex])
+    }
+    activeClip.loop = false
+    bindActiveVideoEvents(curVideo, activeClip)
+    if (curVideo.paused) curVideo.play().catch(() => {})
+    preloadStandby(url)
+    return
+  }
+
+  // If the current clip just finished naturally and the next clip is the same video,
+  // replay in place without swapping slots.
+  if (activeClip && activeClip.ended && activeClip.id === resolvedId && curVideo.dataset.src === url && curVideo.readyState >= 2) {
+    loadSeq += 1
+    loadingClipKey = ''
+    const nextClip = {
+      key,
+      id: resolvedId,
+      loop: Boolean(target.loop),
+      source: target.source || 'idle',
+      token: target.token,
+      workBase: target.workBase || null,
+      rotateWork: Boolean(target.rotateWork),
+      startedAt: Date.now(),
+      ended: false,
+    }
+    activeClip = nextClip
+    playingActionId = nextClip.id
+    markClipActivated(nextClip)
+    bindActiveVideoEvents(curVideo, nextClip)
+    curVideo.currentTime = 0
+    curVideo.play().catch(() => {})
+    return
+  }
+
   if (key === loadingClipKey) return
 
   loadingClipKey = key
-  playingActionId = resolvedId
-
+  const seq = ++loadSeq
   const nextIndex = 1 - activeVideoIndex
   const nextVideo = videoSlots[nextIndex]
-  nextVideo.loop = Boolean(target.loop)
-  nextVideo.onended = target.loop
-    ? null
-    : () => {
-        if (activeClipKey !== key) return
-        if (oneShot && oneShot.token === target.token) oneShot = null
-        if (ambientClip && ambientClip.token === target.token) ambientClip = null
-        syncMotion(Date.now())
-      }
+  clearVideoHandlers(nextVideo)
 
   const activate = () => {
-    if (loadingClipKey !== key || !animatedSkin || !windowVisible) return
+    if (seq !== loadSeq || loadingClipKey !== key || !animatedSkin || !windowVisible) return
+    const nextClip = {
+      key,
+      id: resolvedId,
+      loop: Boolean(target.loop),
+      source: target.source || 'idle',
+      token: target.token,
+      workBase: target.workBase || null,
+      rotateWork: Boolean(target.rotateWork),
+      startedAt: Date.now(),
+      ended: false,
+    }
+    markClipActivated(nextClip)
+    bindActiveVideoEvents(nextVideo, nextClip)
     nextVideo.play().catch(() => {})
-    showVideoSlot(nextIndex, key)
+    showVideoSlot(nextIndex, nextClip)
   }
 
   if (nextVideo.dataset.src === url && nextVideo.readyState >= 2) {
-    nextVideo.currentTime = 0
-    activate()
+    if (nextVideo.currentTime <= 0.05 && !nextVideo.seeking) {
+      activate()
+    } else {
+      nextVideo.onseeked = () => {
+        nextVideo.onseeked = null
+        activate()
+      }
+      nextVideo.currentTime = 0
+    }
   } else {
     nextVideo.dataset.src = url
     nextVideo.onloadeddata = () => {
       nextVideo.onloadeddata = null
       activate()
+    }
+    nextVideo.onerror = () => {
+      nextVideo.onerror = null
+      if (seq === loadSeq) loadingClipKey = ''
     }
     nextVideo.src = url
     nextVideo.load()
@@ -345,10 +449,13 @@ function applyAnimatedConfig(config) {
   videoLayer.classList.toggle('hidden', !animatedSkin)
   if (animatedSkin) {
     avatar.classList.remove('hidden-by-video')
-    activeClipKey = ''
+    activeClip = null
     loadingClipKey = ''
+    loadSeq += 1
+    activeWorkBase = null
+    workCycle = 0
     touchActivity()
-    if (skinVideos?.wave) triggerOneShot('wave')
+    if (skinVideos?.wave) triggerOneShot('wave', { urgent: true })
     else syncMotion()
   } else {
     avatar.classList.remove('hidden-by-video')
@@ -362,7 +469,7 @@ function handlePetClickReaction() {
   const wasSleeping = playingActionId === 'sleeping'
   touchActivity(now)
   if (wasSleeping) {
-    triggerOneShot('wave')
+    triggerOneShot('wave', { urgent: true })
     return
   }
   pokeTimestamps = pokeTimestamps.filter(ts => now - ts < 5000)
@@ -371,10 +478,10 @@ function handlePetClickReaction() {
   const busy = Boolean((act && WORK_ACTION_SET.has(act.state) && act.until > now) || motionState.runningTaskCount > 0)
   if ((!busy && pokeTimestamps.length >= 3) || (busy && pokeTimestamps.length >= 2)) {
     pokeTimestamps = []
-    triggerOneShot('pout_turn')
+    triggerOneShot('pout_turn', { urgent: true })
     return
   }
-  triggerOneShot(busy ? 'sweat' : 'petting')
+  triggerOneShot(busy ? 'sweat' : 'petting', { urgent: true })
 }
 
 function handlePetRubMove(clientX) {
@@ -395,7 +502,7 @@ function handlePetRubMove(clientX) {
   if (rubState.dist >= RUB_DIST_PX && rubState.reversals >= RUB_REVERSALS) {
     rubState = { lastX: null, lastDir: 0, dist: 0, reversals: 0, since: 0, cooldownUntil: now + RUB_COOLDOWN_MS }
     touchActivity(now)
-    triggerOneShot('petting')
+    triggerOneShot('petting', { urgent: true })
   }
 }
 
@@ -830,12 +937,21 @@ function onTurn(payload) {
   bounce()
   const totalDelta = Object.values(deltas).reduce((sum, v) => sum + (Number.isFinite(v) ? v : 0), 0)
   const now = Date.now()
-  const proudActive = Boolean(oneShot && oneShot.id === 'proud' && oneShot.until > now)
-  if (totalDelta >= 2) triggerOneShot('eat_tokens')
-  else if (totalDelta >= 1) {
-    if (!proudActive) triggerOneShot('eat_tokens')
-  } else if (!proudActive) {
-    triggerOneShot('done')
+  const activePlayedMs =
+    oneShot && activeClip && !activeClip.ended && activeClip.source === 'oneShot' && activeClip.token === oneShot.token
+      ? Math.max(0, now - activeClip.startedAt)
+      : 0
+  const reaction = chooseTurnReaction({
+    totalDelta,
+    currentOneShot: oneShot,
+    now,
+    activePlayedMs,
+  })
+  if (reaction) {
+    const canReplaceEarly = Boolean(
+      activeClip && !activeClip.ended && activeClip.source === 'oneShot' && activePlayedMs < 400,
+    )
+    triggerOneShot(reaction, { urgent: canReplaceEarly })
   }
   if (noteKind === 'wait') return // the wait matters more
   const children = [el('span', '', '回复完了，这轮用了')]
@@ -916,7 +1032,7 @@ pet.addEventListener('dblclick', () => {
   touchActivity()
   pokeTimestamps = []
   hideBubble()
-  triggerOneShot('pout_turn')
+  triggerOneShot('pout_turn', { urgent: true })
 })
 pet.addEventListener('mousemove', e => handlePetRubMove(e.clientX))
 pet.addEventListener('mouseleave', () => {
@@ -989,10 +1105,13 @@ window.whale.onMotion(next => {
   }
   if (act && act.eventId && act.eventId !== lastHookEventId) {
     lastHookEventId = act.eventId
-    touchActivity(now)
-    if (act.event === 'SessionStart') triggerOneShot('wave')
-    else if (act.event === 'Stop' && act.state === 'done') triggerOneShot('done')
-    else if (act.event === 'Stop' && act.state === 'proud') triggerOneShot('proud')
+    const freshEvent = !Number.isFinite(act.until) || act.until > now
+    if (freshEvent) {
+      touchActivity(now)
+      if (act.event === 'SessionStart') triggerOneShot('wave', { urgent: false })
+      else if (act.event === 'Stop' && act.state === 'done') triggerOneShot('done', { urgent: false })
+      else if (act.event === 'Stop' && act.state === 'proud') triggerOneShot('proud', { urgent: false })
+    }
   }
   syncMotion(now)
 })
@@ -1001,16 +1120,28 @@ window.whale.onVisible(visible => {
   const nextVisible = Boolean(visible)
   const now = Date.now()
   const returningFromHidden = nextVisible && !windowVisible
-  if (!nextVisible && windowVisible) hiddenAt = now
+  if (!nextVisible && windowVisible) {
+    hiddenAt = now
+    pausedAt = now
+  }
   windowVisible = nextVisible
   if (returningFromHidden && animatedSkin) {
+    if (pausedAt > 0) {
+      const pausedMs = Math.max(0, now - pausedAt)
+      pausedAt = 0
+      if (oneShot && Number.isFinite(oneShot.until)) oneShot.until += pausedMs
+      if (ambientClip && Number.isFinite(ambientClip.until)) ambientClip.until += pausedMs
+      if (nextAmbientAt > 0) nextAmbientAt += pausedMs
+      if (activeClip && Number.isFinite(activeClip.startedAt)) activeClip.startedAt += pausedMs
+    }
     const wasSleeping = playingActionId === 'sleeping' || now - lastInteractAt >= SLEEP_AFTER_MS
     const awayLongEnough = hiddenAt > 0 && now - hiddenAt >= RETURN_WAVE_AFTER_MS
-    touchActivity(now)
     if (wasSleeping || awayLongEnough) {
-      triggerOneShot('wave')
+      touchActivity(now)
+      triggerOneShot('wave', { urgent: true })
       return
     }
+    lastInteractAt = now
   }
   syncMotion(now)
 })
